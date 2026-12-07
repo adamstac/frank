@@ -1,0 +1,30 @@
+{
+  "frontend/main.ts": {
+    "file": "assets/main-A.js",
+    "isEntry": true,
+    "imports": ["_shared.js"],
+    "dynamicImports": ["_lazy.js"],
+    "css": ["assets/entry-A.css"],
+    "assets": ["assets/logo-A.svg"],
+    "futureField": "ignored"
+  },
+  "_shared.js": {
+    "file": "assets/shared-A.js",
+    "imports": ["_cycle.js"],
+    "css": ["assets/shared-A.css", "assets/common-A.css"]
+  },
+  "_cycle.js": {
+    "file": "assets/cycle-A.js",
+    "imports": ["_shared.js"],
+    "css": ["assets/common-A.css"]
+  },
+  "_lazy.js": {
+    "file": "assets/lazy-A.js",
+    "isDynamicEntry": true,
+    "assets": ["assets/lazy-A.txt"]
+  },
+  "frontend/other.ts": {
+    "file": "assets/other-A.js",
+    "isEntry": true
+  }
+}

@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in Frank does not work as documented.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Frank version
+      description: Output of `go tool frank version`.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Go version and OS
+      description: For example `go1.26.5 darwin/arm64`.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include relevant output and exit status. Remove secrets and private data.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Smallest reproduction
+      description: The exact commands and code needed to see the problem.
+    validations:
+      required: true
