@@ -18,7 +18,9 @@ import (
 // SchemaV1 is the supported inspection schema.
 const SchemaV1 Schema = "frank.inspect/v1"
 
-// FrameworkVersion is this framework's release version.
+// FrameworkVersion is the frozen inspection protocol identity carried in every
+// frank.inspect/v1 envelope. It is not the module release version; use
+// `go tool frank version` for that.
 const FrameworkVersion Version = "v0.1.0-alpha.2"
 
 // Schema identifies a closed inspection wire schema.

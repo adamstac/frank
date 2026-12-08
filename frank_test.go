@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -279,4 +280,136 @@ func code(err error) string {
 		return string(diagnostic.Diagnostic.Code)
 	}
 	return ""
+}
+
+func TestRouterMethodsAndMiddlewareCoverage(t *testing.T) {
+	app, _ := frank.New()
+	var seen []string
+	record := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, r.Method+" "+r.URL.Path)
+			next.ServeHTTP(w, r)
+		})
+	}
+	if err := app.Use(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Get("/get", ok, frank.Name("get")); err != nil {
+		t.Fatal(err)
+	}
+	for method, declare := range map[string]func(string, frank.Handler, ...frank.RouteOption) error{
+		http.MethodPost: app.Post, http.MethodPut: app.Put, http.MethodPatch: app.Patch, http.MethodDelete: app.Delete,
+	} {
+		if err := declare("/verb/"+strings.ToLower(method), ok); err != nil {
+			t.Fatalf("declare %s: %v", method, err)
+		}
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		method, path string
+		status       int
+		allow        string
+	}{
+		{http.MethodGet, "/get", http.StatusOK, ""},
+		{http.MethodHead, "/get", http.StatusOK, ""},
+		{http.MethodPost, "/get", http.StatusMethodNotAllowed, "GET, HEAD"},
+		{http.MethodGet, "/missing", http.StatusNotFound, ""},
+		{http.MethodPost, "/verb/post", http.StatusOK, ""},
+		{http.MethodPut, "/verb/put", http.StatusOK, ""},
+		{http.MethodPatch, "/verb/patch", http.StatusOK, ""},
+		{http.MethodDelete, "/verb/delete", http.StatusOK, ""},
+	}
+	for _, test := range tests {
+		recorder := httptest.NewRecorder()
+		app.ServeHTTP(recorder, httptest.NewRequest(test.method, test.path, nil))
+		if recorder.Code != test.status || recorder.Header().Get("Allow") != test.allow {
+			t.Errorf("%s %s = %d Allow %q, want %d Allow %q", test.method, test.path, recorder.Code, recorder.Header().Get("Allow"), test.status, test.allow)
+		}
+	}
+
+	for _, request := range seen {
+		if request == "POST /get" || request == "GET /missing" {
+			t.Fatalf("app middleware ran on an unmatched request: %v", seen)
+		}
+	}
+	if len(seen) != 6 {
+		t.Fatalf("app middleware saw %d matched requests, want 6: %v", len(seen), seen)
+	}
+}
+
+func TestGroupMiddlewareIsCapturedAtDeclaration(t *testing.T) {
+	app, _ := frank.New()
+	group, err := app.Group("/g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Group", "1")
+			next.ServeHTTP(w, r)
+		})
+	}
+	if err := group.Get("/before", ok); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Use(tag); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Post("/after", ok); err != nil {
+		t.Fatal(err)
+	}
+	for method, declare := range map[string]func(string, frank.Handler, ...frank.RouteOption) error{
+		http.MethodPut: group.Put, http.MethodPatch: group.Patch, http.MethodDelete: group.Delete,
+	} {
+		if err := declare("/verb", ok); err != nil {
+			t.Fatalf("group %s: %v", method, err)
+		}
+	}
+	if err := group.Use(nil); code(err) != string(frank.DiagnosticNilMiddleware) {
+		t.Fatalf("nil group middleware: %v", err)
+	}
+	if err := app.Build(); err == nil {
+		t.Fatal("build accepted a graph with a nil-middleware diagnostic")
+	}
+
+	app, _ = frank.New()
+	group, _ = app.Group("/g")
+	_ = group.Get("/before", ok)
+	_ = group.Use(tag)
+	_ = group.Post("/after", ok)
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Use(tag); code(err) != string(frank.StateGraphFrozen) {
+		t.Fatalf("Use after Build: %v", err)
+	}
+	for path, want := range map[string]string{"/g/before": "", "/g/after": "1"} {
+		method := http.MethodGet
+		if path == "/g/after" {
+			method = http.MethodPost
+		}
+		recorder := httptest.NewRecorder()
+		app.ServeHTTP(recorder, httptest.NewRequest(method, path, nil))
+		if recorder.Code != http.StatusOK || recorder.Header().Get("X-Group") != want {
+			t.Errorf("%s %s = %d X-Group %q, want 200 %q", method, path, recorder.Code, recorder.Header().Get("X-Group"), want)
+		}
+	}
+	routes, err := app.Routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range routes {
+		if filepath.Base(route.Source.File) != "frank_test.go" || route.Source.Line <= 0 {
+			t.Errorf("route %s %s attributed to %s:%d, want the declaring test line", route.Method, route.Pattern, route.Source.File, route.Source.Line)
+		}
+	}
+	var zero frank.Group
+	if err := zero.Use(tag); code(err) != string(frank.StateInvalid) {
+		t.Fatalf("zero-value group Use: %v", err)
+	}
+	if err := zero.Get("/x", ok); code(err) != string(frank.StateInvalid) {
+		t.Fatalf("zero-value group Get: %v", err)
+	}
 }
