@@ -1,4 +1,24 @@
 // Package inspection defines Frank's versioned graph inspection protocol.
+//
+// # Route sources
+//
+// A route's source is the call site that registered it: the file and line of
+// the App or Group method call (Get, Post, Put, Patch, Delete or Handle) that
+// declared the route. Frank records only that caller and looks no further up
+// the stack. Routes registered through a shared helper therefore all report the
+// helper's line, not the lines that called the helper. A grouped route reports
+// its Group method call, not the Group call that created the group.
+//
+// [FromApp] reports each source relative to the project root, with forward
+// slashes. A source outside the project root fails with [CodeInvalidSource], so
+// a registration helper whose file lies outside the root, such as one in a
+// dependency module, makes inspection fail.
+//
+// To get one source per route, call the App or Group methods directly where
+// each route is declared. For shared path prefixes, name prefixes and
+// middleware, use a Group with NamePrefix and GroupMiddleware rather than a
+// wrapper. If a helper stays, identify its routes by method, pattern and name,
+// which inspection reports for every route.
 package inspection
 
 import (
@@ -64,7 +84,8 @@ type Route struct {
 	Order   int    `json:"order"`
 }
 
-// Source is normalized source metadata.
+// Source is normalized source metadata, relative to the project root. A
+// route's source is its registration call site; see the package documentation.
 type Source struct {
 	File string `json:"file"`
 	Line int    `json:"line"`

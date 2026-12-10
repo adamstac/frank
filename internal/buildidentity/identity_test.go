@@ -250,7 +250,7 @@ func TestReadFileRealProjectPinnedModuleAndWorkspaceBuilds(t *testing.T) {
 	checkout := filepath.Join(t.TempDir(), "checkout-frank")
 	buildCheckout := exec.CommandContext(testCommandContext(t), "go", "build", "-o", checkout, "./cmd/frank")
 	buildCheckout.Dir = moduleRoot
-	buildCheckout.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=go1.26.5")
+	buildCheckout.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local")
 	if output, err := buildCheckout.CombinedOutput(); err != nil {
 		t.Fatalf("build standalone checkout CLI: %v\n%s", err, output)
 	}
@@ -335,7 +335,7 @@ func TestOfflineVersionedReplacementBuildRecords(t *testing.T) {
 		output := filepath.Join(root, "artifact")
 		cmd := exec.CommandContext(testCommandContext(t), "go", "build", "-mod=mod", "-o", output, pkg)
 		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GOPROXY="+proxyURL, "GOSUMDB=off", "GONOSUMDB=*", "GOWORK=off", "GOTOOLCHAIN=go1.26.5")
+		cmd.Env = append(os.Environ(), "GOPROXY="+proxyURL, "GOSUMDB=off", "GONOSUMDB=*", "GOWORK=off", "GOTOOLCHAIN=local")
 		if commandOutput, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build versioned %s: %v\n%s", name, err, commandOutput)
 		}
@@ -417,7 +417,7 @@ func buildRealFixture(t *testing.T, root, mode, output, pkg string) {
 	}
 	cmd := exec.CommandContext(testCommandContext(t), "go", args...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=go1.26.5", "GOWORK=auto")
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "GOWORK=auto")
 	if mode != "workspace" {
 		cmd.Dir = filepath.Join(root, "app")
 		cmd.Env = append(cmd.Env, "GOWORK=off")
@@ -431,7 +431,7 @@ func runProjectToolVersion(t *testing.T, root, mode string) {
 	t.Helper()
 	cmd := exec.CommandContext(testCommandContext(t), "go", "tool", "frank", "version")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=go1.26.5", "GOWORK=auto")
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "GOWORK=auto")
 	if mode != "workspace" {
 		cmd.Dir = filepath.Join(root, "app")
 		cmd.Env = append(cmd.Env, "GOWORK=off")

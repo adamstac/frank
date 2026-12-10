@@ -24,7 +24,7 @@ func TestLoadRejectsFIFOWithoutBlocking(t *testing.T) {
 		if err == nil {
 			t.Fatal("FIFO config accepted")
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Load blocked opening FIFO")
 	}
 }

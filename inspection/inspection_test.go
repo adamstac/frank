@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -32,6 +33,65 @@ func TestEncodeDecodeAndSource(t *testing.T) {
 	}
 	if _, err := inspection.Decode(context.Background(), strings.NewReader(b.String()+"{}")); err == nil {
 		t.Fatal("accepted second JSON value")
+	}
+}
+
+func callerLine() int {
+	_, _, line, _ := runtime.Caller(1)
+	return line
+}
+
+func registerGet(app *frank.App, pattern string) (int, error) {
+	return callerLine(), app.Get(pattern, func(*frank.Ctx) error { return nil })
+}
+
+func registerGroupGet(group *frank.Group, pattern string) (int, error) {
+	return callerLine(), group.Get(pattern, func(*frank.Ctx) error { return nil })
+}
+
+func TestRouteSourceIsRegistrationCallSite(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{}
+	for _, pattern := range []string{"/helper/a", "/helper/b"} {
+		line, err := registerGet(app, pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[pattern] = line
+	}
+	direct, err := callerLine(), app.Get("/direct", func(*frank.Ctx) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want["/direct"] = direct
+	group, err := app.Group("/g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want["/g/helper"], err = registerGroupGet(group, "/helper"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := inspection.FromApp(context.Background(), app, "..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want["/helper/a"] != want["/helper/b"] || want["/helper/a"] == direct {
+		t.Fatalf("helper lines %d and %d, direct line %d", want["/helper/a"], want["/helper/b"], direct)
+	}
+	if len(envelope.Routes) != len(want) {
+		t.Fatalf("routes=%#v", envelope.Routes)
+	}
+	for _, route := range envelope.Routes {
+		got := route.Source
+		if got.File != "inspection/inspection_test.go" || got.Line != want[route.Pattern] {
+			t.Errorf("%s %s source = %s:%d, want inspection/inspection_test.go:%d", route.Method, route.Pattern, got.File, got.Line, want[route.Pattern])
+		}
 	}
 }
 

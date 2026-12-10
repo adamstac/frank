@@ -94,6 +94,8 @@ func productionDependencies() dependencies {
 	}
 }
 
+const unknownCommand = "command must be inspect, routes, dev, or version; run frank help"
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -101,8 +103,14 @@ func main() {
 }
 
 func run(parent context.Context, args []string, stdout, stderr io.Writer, deps dependencies) int {
+	if text, ok, usage := helpRequest(args); ok {
+		if usage != nil {
+			return report(stderr, usage)
+		}
+		return runHelp(text, stdout, stderr)
+	}
 	if len(args) == 0 {
-		return report(stderr, &cliError{code: codeUsage, message: "command must be inspect, routes, dev, or version", exit: exitUsage})
+		return report(stderr, &cliError{code: codeUsage, message: unknownCommand, exit: exitUsage})
 	}
 	if args[0] == "version" {
 		return runVersion(args[1:], stdout, stderr, deps.runningIdentity)
@@ -111,7 +119,7 @@ func run(parent context.Context, args []string, stdout, stderr io.Writer, deps d
 		return runDev(parent, args[1:], stdout, stderr, deps.development)
 	}
 	if args[0] != string(commandInspect) && args[0] != string(commandRoutes) {
-		return report(stderr, &cliError{code: codeUsage, message: "command must be inspect, routes, dev, or version", exit: exitUsage})
+		return report(stderr, &cliError{code: codeUsage, message: unknownCommand, exit: exitUsage})
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()

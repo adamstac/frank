@@ -1,5 +1,29 @@
 // Package vite resolves explicit Vite development URLs and serves validated,
 // application-embedded production outputs.
+//
+// # Production asset paths
+//
+// In production, [Assets.Entry] returns root-relative URLs under /assets/, such
+// as /assets/main-1a2b3c4d.js, and [Assets.Handler] serves them only when it is
+// registered at [AssetPattern]. Production assets must therefore be served at
+// the root /assets/ path of the origin the browser loads the page from:
+//
+//	app.Get(vite.AssetPattern, assets.Handler())
+//
+// [NewProduction] rejects outputs outside assets/. Build with Vite's default
+// assets directory, "assets", and its default base, "/", so that URLs Vite
+// writes into built files also point at /assets/.
+//
+// Recommended setups:
+//   - Give the application its own origin or port, such as app.example.com or
+//     example.com:8443, so its /assets/ is the origin's /assets/.
+//   - Put a reverse proxy in front that forwards /assets/ to the application
+//     unchanged, without adding or stripping a path prefix.
+//
+// Mounting the application under a path prefix, such as example.com/app/, is
+// not supported in production today. Production Entry URLs take no base path,
+// so they would miss the mount. In development, [WithBase] sets the Vite base
+// path.
 package vite
 
 import (
@@ -19,7 +43,8 @@ import (
 	"frankgo.dev/frank"
 )
 
-// AssetPattern is Frank's alpha.2 application-owned asset route.
+// AssetPattern is Frank's alpha.2 application-owned asset route. Production
+// assets must be served at this root path; see the package documentation.
 const AssetPattern = "/assets/{path...}"
 
 // Code identifies a stable Vite failure class.
@@ -181,7 +206,9 @@ func decodeManifest(data []byte) (map[string]manifestChunk, error) {
 	return manifest, nil
 }
 
-// Entry resolves one exact Vite logical source key.
+// Entry resolves one exact Vite logical source key. Production URLs are
+// root-relative paths under /assets/; development URLs are absolute URLs on the
+// Vite origin.
 func (a *Assets) Entry(source string) (Entry, error) {
 	if a == nil || (a.mode != modeDevelopment && a.mode != modeProduction) {
 		return Entry{}, viteError(CodeInvalidState, "assets are not initialized", nil)

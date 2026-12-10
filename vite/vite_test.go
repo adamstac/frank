@@ -115,6 +115,43 @@ func TestProductionEntryResolutionAndCopies(t *testing.T) {
 	}
 }
 
+func TestProductionURLsAreServedAtRootAssetPath(t *testing.T) {
+	assets := validAssets(t)
+	entry, err := assets.Entry("frontend/main.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Get(AssetPattern, assets.Handler()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	urls := append(append([]string(nil), entry.Scripts...), entry.Styles...)
+	if len(urls) == 0 {
+		t.Fatal("entry has no URLs")
+	}
+	for _, assetURL := range urls {
+		if !strings.HasPrefix(assetURL, "/assets/") || strings.Contains(assetURL, "://") {
+			t.Errorf("production URL %q is not a root /assets/ path", assetURL)
+		}
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, assetURL, nil))
+		if response.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", assetURL, response.Code)
+		}
+		response = httptest.NewRecorder()
+		app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/app"+assetURL, nil))
+		if response.Code != http.StatusNotFound {
+			t.Errorf("GET /app%s = %d, want 404 because production assets are not mounted under a prefix", assetURL, response.Code)
+		}
+	}
+}
+
 func TestProductionConstructionFailures(t *testing.T) {
 	tests := []struct {
 		dir  string

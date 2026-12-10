@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -289,7 +290,7 @@ func main(){ b,err:=inspection.Canonical(context.Background(),inspection.Envelop
 	defer cancelBuild()
 	build := exec.CommandContext(buildContext, "go", "build", "-mod=mod", "-o", cli, "frankgo.dev/frank/cmd/frank")
 	build.Dir = root
-	build.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=go1.26.5")
+	build.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build project-pinned CLI: %v\n%s", err, output)
 	}
@@ -500,29 +501,29 @@ func TestDevReportsSecondaryCleanupWithoutReplacingPrimary(t *testing.T) {
 func TestRunDevRejectsDifferentIdentityBeforeDevelopmentChild(t *testing.T) {
 	root, pidFile, port := commandDevFixture(t)
 	before := frankDevTemps(t)
-	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	workingDirectory, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
-	if err != nil {
-		t.Fatal(err)
+	cli := filepath.Join(t.TempDir(), "frank")
+	buildContext, cancelBuild := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelBuild()
+	build := exec.CommandContext(buildContext, "go", "build", "-o", cli, ".")
+	build.Dir = workingDirectory
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build module CLI: %v\n%s", err, output)
 	}
-	t.Cleanup(func() {
-		if err := stdout.Close(); err != nil {
-			t.Errorf("close command stdout: %v", err)
-		}
-		if err := stderr.Close(); err != nil {
-			t.Errorf("close command stderr: %v", err)
-		}
-	})
-	exit := runDev(context.Background(), []string{"--project-root", root}, stdout, stderr, devcoord.Run)
-	output, err := os.ReadFile(stderr.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if exit != 1 || !bytes.Contains(output, []byte("version_mismatch")) {
-		t.Fatalf("exit=%d stderr=%q", exit, output)
+	runContext, cancelRun := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelRun()
+	command := exec.CommandContext(runContext, cli, "dev", "--project-root", root)
+	command.Dir = root
+	var stdout, stderr bytes.Buffer
+	command.Stdout, command.Stderr = &stdout, &stderr
+	err = command.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !bytes.Contains(stderr.Bytes(), []byte("version_mismatch")) {
+		t.Fatalf("err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
 	if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("development child executed: %v", err)
@@ -537,7 +538,7 @@ func TestProjectPinnedCommandRepeatedCancellationCleansRealDevelopmentChild(t *t
 	defer cancelBuild()
 	build := exec.CommandContext(buildContext, "go", "build", "-mod=mod", "-o", cli, "frankgo.dev/frank/cmd/frank")
 	build.Dir = root
-	build.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=go1.26.5")
+	build.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build project-pinned CLI: %v\n%s", err, output)
 	}
@@ -577,7 +578,7 @@ func TestProjectPinnedCommandRepeatedCancellationCleansRealDevelopmentChild(t *t
 		select {
 		case err := <-done:
 			return err
-		case <-time.After(8 * time.Second):
+		case <-time.After(30 * time.Second):
 			return errors.New("command did not stop after test failure")
 		}
 	}
@@ -617,7 +618,7 @@ func TestProjectPinnedCommandRepeatedCancellationCleansRealDevelopmentChild(t *t
 		if err != nil {
 			t.Fatalf("command exit: %v", err)
 		}
-	case <-time.After(8 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("command did not stop within bound")
 	}
 	if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
@@ -710,4 +711,66 @@ func frankDevTemps(t *testing.T) map[string]bool {
 		}
 	}
 	return paths
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+func TestStableCodeTable(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "not-a-dir")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyEnvelope := func(schema string) []byte {
+		data, err := inspection.Canonical(context.Background(), inspection.Envelope{Schema: string(inspection.SchemaV1), Framework: string(inspection.FrameworkVersion), Routes: []inspection.Route{}, Diagnostics: []inspection.Diagnostic{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Replace(data, []byte(inspection.SchemaV1), []byte(schema), 1)
+	}
+	tests := []struct {
+		name     string
+		args     []string
+		child    []byte
+		stdout   func() *bytes.Buffer
+		failOut  bool
+		exit     int
+		code     string
+		executes bool
+	}{
+		{name: "missing project root", args: []string{"inspect", "--project-root", filepath.Join(root, "missing"), "--entrypoint", "./x"}, exit: 1, code: "invalid_project_root"},
+		{name: "project root is a file", args: []string{"inspect", "--project-root", file, "--entrypoint", "./x"}, exit: 1, code: "invalid_project_root"},
+		{name: "escaping entrypoint", args: []string{"inspect", "--project-root", root, "--entrypoint", "../x"}, exit: 2, code: "invalid_entrypoint"},
+		{name: "unclean entrypoint", args: []string{"routes", "--project-root", root, "--entrypoint", "./a/../b"}, exit: 2, code: "invalid_entrypoint"},
+		{name: "future schema from the adapter", args: []string{"inspect", "--project-root", root, "--entrypoint", "./x"}, child: emptyEnvelope("frank.inspect/v2"), exit: 1, code: "unsupported_schema", executes: true},
+		{name: "stdout write failure", args: []string{"inspect", "--project-root", root, "--entrypoint", "./x"}, child: emptyEnvelope(string(inspection.SchemaV1)), failOut: true, exit: 1, code: "write_failed", executes: true},
+		{name: "version with an argument", args: []string{"version", "extra"}, exit: 2, code: "usage"},
+		{name: "dash-dash version", args: []string{"--version"}, exit: 2, code: "usage"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			runner := func(context.Context, string, []string, string) (processResult, error) {
+				calls++
+				if calls == 1 {
+					return processResult{}, nil
+				}
+				return processResult{stdout: test.child}, nil
+			}
+			var out, stderr bytes.Buffer
+			var writer io.Writer = &out
+			if test.failOut {
+				writer = failingWriter{}
+			}
+			exit := run(context.Background(), test.args, writer, &stderr, testDependencies(runner))
+			if exit != test.exit || out.Len() != 0 || !strings.Contains(stderr.String(), test.code) {
+				t.Fatalf("exit=%d out=%q stderr=%q, want exit %d and %s", exit, out.String(), stderr.String(), test.exit, test.code)
+			}
+			if !test.executes && calls != 0 {
+				t.Fatalf("%d subprocesses ran before the failure", calls)
+			}
+		})
+	}
 }

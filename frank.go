@@ -1,4 +1,27 @@
 // Package frank provides an immutable net/http application graph.
+//
+// # Application shape
+//
+// Declare the graph in one application constructor, and call it from every
+// entrypoint. The constructor declares routes, keeps its dependencies for
+// request time, and builds the App. It calls no services and does no IO. The
+// serving entrypoint passes real services and serves the built App. The
+// inspection entrypoint passes inert services, opens no stores or listeners,
+// and gives the built App to the inspection package's FromApp. Both call the
+// same constructor, so inspection reports the routes that serving runs. The
+// package example shows this shape, including a private media route.
+//
+// # Public assets and private media
+//
+// The vite package's Assets.Handler is for public, immutable assets only. It
+// serves files embedded in the binary and listed in the Vite manifest, reads
+// each one whole, marks every hit "Cache-Control: public, max-age=31536000,
+// immutable", checks no authorization, and ignores Range headers.
+//
+// Serve private or large media from its own authenticated route instead. That
+// route's handler can call [http.ServeContent] to answer Range and conditional
+// requests. Frank GET routes also answer HEAD, because [http.ServeMux] matches
+// HEAD requests to GET patterns; ServeContent writes no body for HEAD.
 package frank
 
 import (
@@ -41,6 +64,13 @@ type Source struct {
 }
 
 // Route is immutable route metadata returned by an App.
+//
+// Source is the call site that registered the route: the file and line of the
+// App or Group method call (Get, Post, Put, Patch, Delete or Handle). Frank
+// records only that caller and looks no further up the stack, so routes
+// registered through a shared helper all report the helper's line. A grouped
+// route reports its Group method call, not the Group call that created the
+// group.
 type Route struct {
 	Method, Pattern, Name string
 	Source                Source

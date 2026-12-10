@@ -16,10 +16,10 @@ const (
 
 // ErrUnavailable reports build information that cannot establish one complete
 // Frank module identity.
-var ErrUnavailable = errors.New("Frank module identity unavailable")
+var ErrUnavailable = errors.New("frank module identity unavailable")
 
 // ErrMismatch reports two complete Frank module identities that differ.
-var ErrMismatch = errors.New("Frank module identity mismatch")
+var ErrMismatch = errors.New("frank module identity mismatch")
 
 // Source classifies the running command's build provenance without exposing a
 // replacement token.

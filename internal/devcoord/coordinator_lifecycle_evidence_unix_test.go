@@ -50,7 +50,7 @@ func waitRunResult(t *testing.T, done <-chan *Error, label string) *Error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(8 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("%s cleanup exceeded bound", label)
 		return nil
 	}

@@ -19,8 +19,8 @@ dependencies, authentication, data, and lifecycle.
 Frank needs Go 1.25 or later.
 
 ```sh
-go get frankgo.dev/frank@v0.2.1
-go get -tool frankgo.dev/frank/cmd/frank@v0.2.1
+go get frankgo.dev/frank@v0.2.2
+go get -tool frankgo.dev/frank/cmd/frank@v0.2.2
 go tool frank version
 ```
 

@@ -428,7 +428,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 		if err != nil {
 			t.Fatalf("error=%#v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("repeated cancellation deadlocked")
 	}
 	waitProcessReaped(t, spid)

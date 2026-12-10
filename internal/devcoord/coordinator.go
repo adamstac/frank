@@ -381,17 +381,14 @@ func Run(parent context.Context, o Options) (result *Error) {
 		removeTemp = cleanup(children, events, &result, o)
 		return result
 	}
-	for {
-		select {
-		case ev := <-events:
-			observe(ev)
+	select {
+	case ev := <-events:
+		observe(ev)
+		result = eventError(ev)
+	case <-parent.Done():
+		if ev, ok := bufferedOutcome(events); ok {
 			result = eventError(ev)
-		case <-parent.Done():
-			if ev, ok := bufferedOutcome(events); ok {
-				result = eventError(ev)
-			}
 		}
-		break
 	}
 	removeTemp = cleanup(children, events, &result, o)
 	return result
