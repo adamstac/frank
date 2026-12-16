@@ -282,9 +282,13 @@ func TestRealProjectPinnedInspectAndRoutesPreserveOutput(t *testing.T) {
 import("context";"os";"frankgo.dev/frank/inspection")
 func main(){ b,err:=inspection.Canonical(context.Background(),inspection.Envelope{Schema:string(inspection.SchemaV1),Framework:string(inspection.FrameworkVersion),Routes:[]inspection.Route{},Diagnostics:[]inspection.Diagnostic{}}); if err!=nil { os.Exit(20) }; if _,err=os.Stdout.Write(b); err!=nil { os.Exit(21) } }
 `
-	if err := os.WriteFile(filepath.Join(root, "inspect", "main.go"), []byte(adapter), 0o600); err != nil {
-		t.Fatal(err)
+	writeAdapter := func(source string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "inspect", "main.go"), []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	writeAdapter(adapter)
 	cli := filepath.Join(t.TempDir(), "frank")
 	buildContext, cancelBuild := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelBuild()
@@ -305,22 +309,42 @@ func main(){ b,err:=inspection.Canonical(context.Background(),inspection.Envelop
 	t.Setenv("GOPROXY", "off")
 	t.Setenv("GOWORK", "off")
 	empty := inspection.Envelope{Schema: string(inspection.SchemaV1), Framework: string(inspection.FrameworkVersion), Routes: []inspection.Route{}, Diagnostics: []inspection.Diagnostic{}}
-	for _, test := range []struct {
+	modes := []struct {
 		command string
 		format  string
 		want    []byte
 	}{
 		{"inspect", "json", validJSON()},
 		{"routes", "human", mustHumanRoutes(t, empty)},
-	} {
-		t.Run(test.command, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			exit := run(context.Background(), []string{test.command, "--project-root", root, "--entrypoint", "./inspect", "--format", test.format}, &stdout, &stderr, deps)
-			if exit != 0 || !bytes.Equal(stdout.Bytes(), test.want) || stderr.Len() != 0 {
-				t.Fatalf("exit=%d stdout=%q want=%q stderr=%q", exit, stdout.Bytes(), test.want, stderr.String())
-			}
-		})
+		{"routes", "json", validJSON()},
 	}
+	check := func(phase string, wantExit int, wantErr string) {
+		t.Helper()
+		for _, test := range modes {
+			t.Run(phase+"/"+test.command+"/"+test.format, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				exit := run(t.Context(), []string{test.command, "--project-root", root, "--entrypoint", "./inspect", "--format", test.format}, &stdout, &stderr, deps)
+				want := test.want
+				if wantExit != 0 {
+					want = nil
+				}
+				if exit != wantExit || !bytes.Equal(stdout.Bytes(), want) || stderr.String() != wantErr {
+					t.Fatalf("exit=%d stdout=%q want=%q stderr=%q want=%q", exit, stdout.Bytes(), want, stderr.String(), wantErr)
+				}
+			})
+		}
+	}
+	check("baseline", 0, "")
+	writeAdapter(adapter + "var _ = missingInspectionSymbol\n")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	result, err := executeProcess(ctx, "go", []string{"build", "-o", filepath.Join(root, "broken"), "./inspect"}, root)
+	if err == nil || result.exit != 1 || !bytes.Contains(result.stderr, []byte("inspect/main.go:4:9: undefined: missingInspectionSymbol")) {
+		t.Fatalf("expected seeded compiler error, exit=%d err=%v", result.exit, err)
+	}
+	check("broken", 1, "frank: build_failed: inspection adapter build failed\n  --> inspect/main.go:4:9: undefined identifier\n")
+	writeAdapter(adapter)
+	check("repaired", 0, "")
 }
 
 func mustHumanRoutes(t *testing.T, envelope inspection.Envelope) []byte {

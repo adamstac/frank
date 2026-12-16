@@ -60,6 +60,7 @@ const (
 type cliError struct {
 	code           cliCode
 	message        string
+	buildHint      string
 	cleanupMessage string
 	cause          error
 	exit           exitClass
@@ -248,6 +249,7 @@ func loadGraph(ctx context.Context, deps dependencies, root, entrypoint string) 
 			if resultErr == nil {
 				resultErr = cleanup
 			} else {
+				resultErr.buildHint = ""
 				resultErr.cause = errors.Join(resultErr.cause, cleanup.cause)
 			}
 		}
@@ -255,6 +257,9 @@ func loadGraph(ctx context.Context, deps dependencies, root, entrypoint string) 
 	binary := filepath.Join(tempDir, "adapter")
 	build, runErr := deps.process(ctx, "go", []string{"build", "-o", binary, entrypoint}, root)
 	if e := processFailure(build, runErr, codeBuildFailed, "inspection adapter build failed"); e != nil {
+		if e.code == codeBuildFailed && build.exit > 0 {
+			e.buildHint = compilerHint(ctx, root, build.stderr)
+		}
 		return inspection.Envelope{}, e
 	}
 	if identityErr := verifyArtifactIdentity(ctx, binary, deps.runningIdentity, deps.readArtifactIdentity); identityErr != nil {
@@ -410,6 +415,11 @@ func humanRoutes(e inspection.Envelope) ([]byte, error) {
 func report(w io.Writer, e *cliError) int {
 	if _, err := fmt.Fprintf(w, "frank: %s: %s\n", e.code, e.message); err != nil {
 		return int(exitFailure)
+	}
+	if e.buildHint != "" {
+		if _, err := io.WriteString(w, e.buildHint); err != nil {
+			return int(exitFailure)
+		}
 	}
 	if e.cleanupMessage != "" {
 		if _, err := fmt.Fprintf(w, "frank: cleanup_failed: %s\n", e.cleanupMessage); err != nil {

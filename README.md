@@ -1,49 +1,32 @@
 # Frank
 
-A small, explicit Go web framework for applications that serve HTML, assets,
-and APIs. Your app stays an ordinary `net/http` program: you own its
-dependencies, authentication, data, and lifecycle.
+Frank brings the feel of Sinatra to Go. Name a route once, build links from
+its name, and serve the app as an ordinary `http.Handler`.
 
-- **Ordinary `net/http`.** A Frank app is an `http.Handler`.
-- **Explicit routes.** Name each route and build the graph once. Frank
-  validates it before serving and turns names back into paths.
-- **Inspectable.** `go tool frank inspect` reports every route, its name, and
-  where it was declared, without starting your server.
-- **Complete renders.** Templates render fully before the response is
-  committed.
-- **One binary.** Embed templates and assets, including production Vite builds,
-  in your Go executable.
+## Try one route
 
-## Install
-
-Frank needs Go 1.25 or later.
+Start in an empty directory with Go 1.25 or later. If you already have a
+module, skip the first command.
 
 ```sh
-go get frankgo.dev/frank@v0.2.2
-go get -tool frankgo.dev/frank/cmd/frank@v0.2.2
+go mod init example.com/songbook
+go get frankgo.dev/frank@v0.2.3
+go get -tool frankgo.dev/frank/cmd/frank@v0.2.3
 go tool frank version
 ```
 
-`go tool frank` always matches the Frank version your project pins. A
-standalone `frank` command is also available:
-
-```sh
-bkt install adamstac/frank
-# or
-curl -fsSL https://bkt.sh/adamstac/frank/install.sh | sh
-```
-
-The standalone command works with projects pinned to the same Frank version.
-
-## Hello, Frank
+Save this as `main.go`. The song title goes into a URL and comes back out
+through the handler. The whole request runs in memory.
 
 ```go
 package main
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 
 	"frankgo.dev/frank"
 )
@@ -53,25 +36,66 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	hello := func(c *frank.Ctx) error {
-		_, err := io.WriteString(c.Response, "Hello, Frank\n")
+	song := func(c *frank.Ctx) error {
+		_, err := io.WriteString(c.Response, c.Param("title"))
 		return err
 	}
-	if err := app.Get("/{$}", hello, frank.Name("home")); err != nil {
+	if err := app.Get("/songs/{title}", song, frank.Name("song")); err != nil {
 		log.Fatal(err)
 	}
 	if err := app.Build(); err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(http.ListenAndServe("127.0.0.1:8080", app))
+
+	link, err := app.Path("song", map[string]string{"title": "My Way"})
+	if err != nil {
+		log.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, link, nil))
+	fmt.Printf("GET %s -> %d %s\n", link, rec.Code, rec.Body)
 }
 ```
 
+Run `go run .` and expect this output.
+
+```text
+GET /songs/My%20Way -> 200 My Way
+```
+
+Change `/songs/{title}` to `/tracks/{title}` and run it again. The link
+follows the new pattern. The handler stays the same.
+
+## Use Frank in an existing app
+
+Mount the built app with `mux.Handle("/songs/", app)` on your
+`http.ServeMux`. The [one-route test](https://frankgo.dev/#agent) lets you
+or your agent verify the new route alongside an existing health check.
+
+The [songbook](https://frankgo.dev/#example) adds HTML templates and
+embedded assets. Frank renders the whole page before writing the response.
+Its [inspection example](https://frankgo.dev/#inspect) shows how to list
+routes and source locations as a table or JSON without starting a server.
+
+## Optional standalone CLI
+
+The project command `go tool frank` uses the version pinned in your module.
+For a standalone `frank` binary, use the install script or the BKT client.
+
+```sh
+curl -fsSL https://bkt.sh/adamstac/frank/install.sh | sh
+# or
+bkt install adamstac/frank
+```
+
+[BKT](https://bkt.sh/) is currently in invite-only beta. Match the standalone
+CLI version to your project's Frank version.
+
 ## Links
 
-- Website: <https://frankgo.dev>
-- API reference: <https://pkg.go.dev/frankgo.dev/frank>
-- Issues: <https://github.com/adamstac/frank/issues>
+- [Website](https://frankgo.dev)
+- [API reference](https://pkg.go.dev/frankgo.dev/frank)
+- [Issues](https://github.com/adamstac/frank/issues)
 
 ## Contributing
 
