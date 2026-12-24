@@ -34,8 +34,18 @@ type Error struct {
 	cause   error
 }
 
-func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
-func (e *Error) Unwrap() error { return e.cause }
+func (e *Error) Error() string {
+	if e == nil {
+		return "nil *view.Error returned as an error"
+	}
+	return string(e.Code) + ": " + e.Message
+}
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
 
 // Renderer owns an immutable clone of application-parsed templates.
 type Renderer struct{ templates *template.Template }

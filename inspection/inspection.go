@@ -106,8 +106,18 @@ type ProtocolError struct {
 	cause   error
 }
 
-func (e *ProtocolError) Error() string { return string(e.Code) + ": " + e.Message }
-func (e *ProtocolError) Unwrap() error { return e.cause }
+func (e *ProtocolError) Error() string {
+	if e == nil {
+		return "nil *inspection.ProtocolError returned as an error"
+	}
+	return string(e.Code) + ": " + e.Message
+}
+func (e *ProtocolError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
 
 // FromApp validates a built app and normalizes source paths under projectRoot.
 func FromApp(ctx context.Context, app *frank.App, projectRoot string) (Envelope, error) {

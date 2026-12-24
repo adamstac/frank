@@ -74,8 +74,18 @@ type Error struct {
 	cause   error
 }
 
-func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
-func (e *Error) Unwrap() error { return e.cause }
+func (e *Error) Error() string {
+	if e == nil {
+		return "nil *vite.Error returned as an error"
+	}
+	return string(e.Code) + ": " + e.Message
+}
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
 
 // Entry contains structured browser asset URLs for one Vite entrypoint.
 type Entry struct {

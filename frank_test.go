@@ -7,8 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"html/template"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
@@ -18,11 +22,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"frankgo.dev/frank"
+	"frankgo.dev/frank/inspection"
+	"frankgo.dev/frank/view"
+	"frankgo.dev/frank/vite"
 )
 
 func ok(c *frank.Ctx) error { _, err := c.Response.Write([]byte("ok")); return err }
@@ -812,6 +821,29 @@ type refusingWriter struct{ http.ResponseWriter }
 
 func (refusingWriter) FlushError() error { return fmt.Errorf("wrapped: %w", http.ErrNotSupported) }
 
+func refuseFlushBehindUnwrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		unwrapOnly(next).ServeHTTP(refusingFlusher{w}, r)
+	})
+}
+
+type refusingFlusher struct{ http.ResponseWriter }
+
+func (refusingFlusher) Flush()            {}
+func (refusingFlusher) FlushError() error { return http.ErrNotSupported }
+
+func unwrapOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(unwrappingWriter{w}, r)
+	})
+}
+
+type unwrappingWriter struct{ http.ResponseWriter }
+
+func (w unwrappingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func hideFlushBehindUnwrap(next http.Handler) http.Handler { return hideFlush(unwrapOnly(next)) }
+
 const (
 	emptyOK    = "HTTP/1.1 200 OK\r\nDate: X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 	earlyHints = "HTTP/1.1 103 Early Hints\r\n\r\n"
@@ -825,10 +857,10 @@ var abandonedStarts = []struct {
 }{
 	{"FlushError", hideFlush, flushThenFail, ""},
 	{"refused FlushError", refuseFlush, flushThenFail, ""},
-	{"Flush", hideFlush, func(c *frank.Ctx) error {
-		c.Response.(http.Flusher).Flush()
-		return errPrivate
-	}, ""},
+	{"FlushError behind Unwrap", hideFlushBehindUnwrap, flushThenFail, ""},
+	{"Flush", hideFlush, flusherThenFail, ""},
+	{"Flush behind Unwrap", hideFlushBehindUnwrap, flusherThenFail, ""},
+	{"refused Flush behind Unwrap", refuseFlushBehindUnwrap, flusherThenFail, ""},
 	{"103", func(next http.Handler) http.Handler { return next }, func(c *frank.Ctx) error {
 		c.Response.WriteHeader(http.StatusEarlyHints)
 		return errPrivate
@@ -836,6 +868,11 @@ var abandonedStarts = []struct {
 }
 
 func flushThenFail(c *frank.Ctx) error { return http.NewResponseController(c.Response).Flush() }
+
+func flusherThenFail(c *frank.Ctx) error {
+	c.Response.(http.Flusher).Flush()
+	return errPrivate
+}
 
 func TestAbandonedStartsWithErrorHandler(t *testing.T) {
 	for _, tc := range abandonedStarts {
@@ -910,6 +947,130 @@ func TestRealStartsStayStarted(t *testing.T) {
 	}
 }
 
+func TestUnsupportedFlushError(t *testing.T) {
+	for name, wrap := range map[string]func(http.Handler) http.Handler{"direct": hideFlush, "behind Unwrap": hideFlushBehindUnwrap} {
+		t.Run(name, func(t *testing.T) {
+			var got error
+			app := oneRoute(t, func(c *frank.Ctx) error {
+				got = http.NewResponseController(c.Response).Flush()
+				return nil
+			})
+			wrap(app).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+
+			if got != http.ErrNotSupported {
+				t.Errorf("Flush = %v, want http.ErrNotSupported itself", got)
+			}
+		})
+	}
+}
+
+var flushers = map[string]func(http.ResponseWriter) error{
+	"controller": func(w http.ResponseWriter) error { return http.NewResponseController(w).Flush() },
+	"Flusher": func(w http.ResponseWriter) error {
+		w.(http.Flusher).Flush()
+		return nil
+	},
+}
+
+type flushErrorWriter struct{ http.ResponseWriter }
+
+func (w flushErrorWriter) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+type flushWriter struct{ http.ResponseWriter }
+
+func (w flushWriter) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
+
+func TestFlushThroughWrappers(t *testing.T) {
+	for name, wrap := range map[string]func(http.ResponseWriter) http.ResponseWriter{
+		"one Unwrap":        func(w http.ResponseWriter) http.ResponseWriter { return unwrappingWriter{w} },
+		"two Unwraps":       func(w http.ResponseWriter) http.ResponseWriter { return unwrappingWriter{unwrappingWriter{w}} },
+		"FlushError only":   func(w http.ResponseWriter) http.ResponseWriter { return flushErrorWriter{w} },
+		"Unwrap then Flush": func(w http.ResponseWriter) http.ResponseWriter { return unwrappingWriter{flushWriter{w}} },
+	} {
+		for how, flush := range flushers {
+			for _, major := range []int{1, 2} {
+				t.Run(fmt.Sprintf("%s/%s/HTTP%d", name, how, major), func(t *testing.T) {
+					t.Parallel()
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					release := make(chan struct{})
+					app := oneRoute(t, func(c *frank.Ctx) error {
+						if _, err := io.WriteString(c.Response, "early "); err != nil {
+							return err
+						}
+						if err := flush(c.Response); err != nil {
+							t.Errorf("flush: %v", err)
+						}
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+						_, err := io.WriteString(c.Response, "late")
+						return err
+					})
+					server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						app.ServeHTTP(wrap(w), r)
+					}))
+					server.EnableHTTP2 = major == 2
+					server.StartTLS()
+					defer server.Close()
+					defer cancel()
+
+					request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					response, err := server.Client().Do(request)
+					if err != nil {
+						t.Fatalf("no response while the handler was running: %v", err)
+					}
+					defer func() {
+						if err := response.Body.Close(); err != nil {
+							t.Error(err)
+						}
+					}()
+					if response.ProtoMajor != major {
+						t.Fatalf("protocol = %s, want HTTP/%d", response.Proto, major)
+					}
+					early := make([]byte, len("early "))
+					if _, err := io.ReadFull(response.Body, early); err != nil || string(early) != "early " {
+						t.Fatalf("read %q, %v while the handler was running", early, err)
+					}
+					close(release)
+					if late, err := io.ReadAll(response.Body); err != nil || string(late) != "late" {
+						t.Errorf("then read %q, %v", late, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestFlushThroughUnwrapStartsResponse(t *testing.T) {
+	for how, flush := range flushers {
+		for hook, extra := range map[string][]frank.Option{"none": nil, "writes": {frank.WithErrorHandler(sorryHandler)}} {
+			t.Run(how+"/"+hook, func(t *testing.T) {
+				var logs bytes.Buffer
+				app := oneRoute(t, func(c *frank.Ctx) error {
+					if err := flush(c.Response); err != nil {
+						t.Errorf("flush: %v", err)
+					}
+					return errPrivate
+				}, append(extra, frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))...)
+				const want = "HTTP/1.1 200 OK\r\nDate: X\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+				if got := rawResponse(t, unwrapOnly(app), http.MethodGet, "/"); got != want {
+					t.Errorf("got %q\nwant %q", got, want)
+				}
+				if got := events(t, &logs); len(got) != 1 || got[0]["committed"] != true {
+					t.Errorf("events = %v, want one committed handler_error", got)
+				}
+			})
+		}
+	}
+}
+
 func TestErrorHandlerReceivesOriginalErrorAndRequest(t *testing.T) {
 	failure := &frank.Failure{Status: 404, Code: "no_song", Public: "No such song", Cause: errPrivate}
 	for name, returned := range map[string]error{"unknown": errPrivate, "known": failure, "joined": errors.Join(errPrivate, failure)} {
@@ -948,47 +1109,126 @@ func TestErrorHandlerReceivesOriginalErrorAndRequest(t *testing.T) {
 	}
 }
 
-func TestNilFailureIsUnknown(t *testing.T) {
-	var failure *frank.Failure
-	for name, returned := range map[string]error{
-		"plain": failure, "wrapped": fmt.Errorf("find: %w", failure), "joined": errors.Join(errPrivate, failure),
-	} {
-		for _, hook := range []string{"none", "quiet", "writes"} {
-			t.Run(name+"/"+hook, func(t *testing.T) {
-				var logs bytes.Buffer
-				calls := 0
-				options := []frank.Option{frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))}
-				want := unknownHead + unknownBody
-				if hook != "none" {
-					options = append(options, frank.WithErrorHandler(func(c *frank.Ctx, err error) {
-						calls++
-						if !strings.Contains(err.Error(), "nil *frank.Failure returned as an error") {
-							t.Errorf("error text = %q", err.Error())
-						}
-						if got := errors.Is(err, errPrivate); got != (name == "joined") {
-							t.Errorf("errors.Is = %v", got)
-						}
-						if hook == "writes" {
-							sorryHandler(c, err)
-						}
-					}))
-				}
-				if hook == "writes" {
-					want = sorryResponse
-				}
-				app := oneRoute(t, func(*frank.Ctx) error { return returned }, options...)
-				if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
-					t.Errorf("got %q\nwant %q", got, want)
-				}
-				if got := events(t, &logs); len(got) != 1 || got[0]["class"] != "unknown" || got[0]["status"] != 500.0 {
-					t.Errorf("events = %v, want one unknown handler_error", got)
-				}
-				if hook != "none" && calls != 1 {
-					t.Errorf("error handler ran %d times, want 1", calls)
-				}
-			})
+var nilErrors = map[string]error{
+	"frank.BuildError":         (*frank.BuildError)(nil),
+	"frank.DiagnosticError":    (*frank.DiagnosticError)(nil),
+	"frank.Failure":            (*frank.Failure)(nil),
+	"frank.StateError":         (*frank.StateError)(nil),
+	"inspection.ProtocolError": (*inspection.ProtocolError)(nil),
+	"view.Error":               (*view.Error)(nil),
+	"vite.Error":               (*vite.Error)(nil),
+}
+
+func TestNilErrorsAreUnknown(t *testing.T) {
+	for typeName, failure := range nilErrors {
+		for name, returned := range map[string]error{
+			"plain": failure, "wrapped": fmt.Errorf("find: %w", failure), "joined": errors.Join(errPrivate, failure),
+		} {
+			for _, hook := range []string{"none", "quiet", "writes"} {
+				t.Run(typeName+"/"+name+"/"+hook, func(t *testing.T) {
+					var logs bytes.Buffer
+					calls := 0
+					options := []frank.Option{frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))}
+					want := unknownHead + unknownBody
+					if hook != "none" {
+						options = append(options, frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+							calls++
+							if !strings.Contains(err.Error(), "nil *"+typeName+" returned as an error") {
+								t.Errorf("error text = %q", err.Error())
+							}
+							if got := errors.Is(err, errPrivate); got != (name == "joined") {
+								t.Errorf("errors.Is = %v", got)
+							}
+							if hook == "writes" {
+								sorryHandler(c, err)
+							}
+						}))
+					}
+					if hook == "writes" {
+						want = sorryResponse
+					}
+					app := oneRoute(t, func(*frank.Ctx) error { return returned }, options...)
+					if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
+						t.Errorf("got %q\nwant %q", got, want)
+					}
+					if got := events(t, &logs); len(got) != 1 || got[0]["class"] != "unknown" || got[0]["status"] != 500.0 {
+						t.Errorf("events = %v, want one unknown handler_error", got)
+					}
+					if hook != "none" && calls != 1 {
+						t.Errorf("error handler ran %d times, want 1", calls)
+					}
+				})
+			}
 		}
 	}
+}
+
+func TestNilErrorsAreComplete(t *testing.T) {
+	var found []string
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path == "." {
+				return nil
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") || name == "internal" || name == "testdata" || path == "archive" {
+				return fs.SkipDir
+			}
+			_, err := os.Stat(filepath.Join(path, "go.mod"))
+			if err == nil {
+				return fs.SkipDir
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		if file.Name.Name == "main" {
+			return nil
+		}
+		for _, declaration := range file.Decls {
+			if name := errorReceiver(declaration); ast.IsExported(name) {
+				found = append(found, file.Name.Name+"."+name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(found)
+	if want := slices.Sorted(maps.Keys(nilErrors)); !slices.Equal(found, want) {
+		t.Errorf("exported error types in the source: %v\nin nilErrors: %v", found, want)
+	}
+}
+
+func errorReceiver(declaration ast.Decl) string {
+	method, ok := declaration.(*ast.FuncDecl)
+	if !ok || method.Recv == nil || method.Name.Name != "Error" || method.Type.Params.NumFields() != 0 || method.Type.Results.NumFields() != 1 {
+		return ""
+	}
+	if result, ok := method.Type.Results.List[0].Type.(*ast.Ident); !ok || result.Name != "string" {
+		return ""
+	}
+
+	name := ""
+	ast.Inspect(method.Recv.List[0].Type, func(node ast.Node) bool {
+		if identifier, ok := node.(*ast.Ident); ok && name == "" {
+			name = identifier.Name
+		}
+		return name == ""
+	})
+	return name
 }
 
 func events(t *testing.T, logs *bytes.Buffer) []map[string]any {

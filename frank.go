@@ -112,6 +112,9 @@ const maxErrorDiagnostics = 10
 type BuildError struct{ Diagnostics []Diagnostic }
 
 func (e *BuildError) Error() string {
+	if e == nil {
+		return "nil *frank.BuildError returned as an error"
+	}
 	total := len(e.Diagnostics)
 	if total == 0 {
 		return "frank build failed"
@@ -158,7 +161,12 @@ func (e *Failure) Unwrap() error {
 // source file's base name, the line, the code and the message.
 type DiagnosticError struct{ Diagnostic Diagnostic }
 
-func (e *DiagnosticError) Error() string { return e.Diagnostic.text() }
+func (e *DiagnosticError) Error() string {
+	if e == nil {
+		return "nil *frank.DiagnosticError returned as an error"
+	}
+	return e.Diagnostic.text()
+}
 
 // StateError is a stable graph lifecycle or reverse-path error.
 type StateError struct {
@@ -203,7 +211,12 @@ const (
 	StateReverseValueMismatch StateCode = "reverse_value_mismatch"
 )
 
-func (e *StateError) Error() string { return e.Code + ": " + e.Message }
+func (e *StateError) Error() string {
+	if e == nil {
+		return "nil *frank.StateError returned as an error"
+	}
+	return e.Code + ": " + e.Message
+}
 
 // Option configures an App.
 type Option func(*App) error
@@ -853,30 +866,43 @@ func (w *trackingWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 func (w *trackingWriter) Flush() {
-	before := w.committed
-	w.committed = true
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		w.committed = true
 		f.Flush()
 		return
 	}
-	w.flushUnsupported(before)
+	_ = w.FlushError()
 }
 func (w *trackingWriter) FlushError() error {
 	before := w.committed
 	w.committed = true
-	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
+	target := flushTarget(w.ResponseWriter)
+	if f, ok := target.(interface{ FlushError() error }); ok {
 		err := f.FlushError()
 		if errors.Is(err, http.ErrNotSupported) {
 			w.flushUnsupported(before)
 		}
 		return err
 	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+	if f, ok := target.(http.Flusher); ok {
 		f.Flush()
 		return nil
 	}
 	w.flushUnsupported(before)
 	return http.ErrNotSupported
+}
+
+func flushTarget(w http.ResponseWriter) http.ResponseWriter {
+	for {
+		switch t := w.(type) {
+		case interface{ FlushError() error }, http.Flusher:
+			return w
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return nil
+		}
+	}
 }
 
 func (w *trackingWriter) flushUnsupported(before bool) {
