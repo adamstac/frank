@@ -10,8 +10,8 @@ module, skip the first command.
 
 ```sh
 go mod init example.com/songbook
-go get frankgo.dev/frank@v0.2.3
-go get -tool frankgo.dev/frank/cmd/frank@v0.2.3
+go get frankgo.dev/frank@v0.3.0
+go get -tool frankgo.dev/frank/cmd/frank@v0.3.0
 go tool frank version
 ```
 

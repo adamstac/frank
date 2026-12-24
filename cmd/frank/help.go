@@ -82,7 +82,7 @@ Example:
   frank version
 
 Prints the Frank module identity the CLI was built from, for example:
-  frank module=frankgo.dev/frank version=v0.2.1 source=module
+  frank module=frankgo.dev/frank version=v0.3.0 source=module
 
 It reads only the CLI's own build information: no project, network or files.
 version accepts no flags or arguments.

@@ -34,6 +34,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -63,6 +64,13 @@ type Source struct {
 	Line int
 }
 
+func (s Source) short() string {
+	if s.File == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", filepath.Base(s.File), s.Line)
+}
+
 // Route is immutable route metadata returned by an App.
 //
 // Source is the call site that registered the route: the file and line of the
@@ -85,11 +93,42 @@ type Diagnostic struct {
 	Order   int
 }
 
-// BuildError aggregates graph diagnostics.
+func (d Diagnostic) text() string {
+	text := d.Code + ": " + d.Message
+	if location := d.Source.short(); location != "" {
+		return location + ": " + text
+	}
+	return text
+}
+
+const maxErrorDiagnostics = 10
+
+// BuildError reports every problem that Build found.
+//
+// Error lists one problem per line, with the source file's base name, the
+// line, the code and the message. It shows at most 10 problems and then says
+// how many it left out. Diagnostics always holds the full list, with full
+// source paths.
 type BuildError struct{ Diagnostics []Diagnostic }
 
 func (e *BuildError) Error() string {
-	return fmt.Sprintf("frank build failed with %d diagnostic(s)", len(e.Diagnostics))
+	total := len(e.Diagnostics)
+	if total == 0 {
+		return "frank build failed"
+	}
+	noun := "diagnostics"
+	if total == 1 {
+		noun = "diagnostic"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "frank build failed with %d %s:", total, noun)
+	for _, d := range e.Diagnostics[:min(total, maxErrorDiagnostics)] {
+		b.WriteString("\n" + d.text())
+	}
+	if total > maxErrorDiagnostics {
+		fmt.Fprintf(&b, "\nand %d more in BuildError.Diagnostics", total-maxErrorDiagnostics)
+	}
+	return b.String()
 }
 
 // Failure describes a known public HTTP failure.
@@ -100,19 +139,26 @@ type Failure struct {
 }
 
 func (e *Failure) Error() string {
+	if e == nil {
+		return "nil *frank.Failure returned as an error"
+	}
 	if e.Cause != nil {
 		return e.Cause.Error()
 	}
 	return e.Public
 }
-func (e *Failure) Unwrap() error { return e.Cause }
+func (e *Failure) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
 
-// DiagnosticError is returned for invalid declarations.
+// DiagnosticError is returned for invalid declarations. Its text holds the
+// source file's base name, the line, the code and the message.
 type DiagnosticError struct{ Diagnostic Diagnostic }
 
-func (e *DiagnosticError) Error() string {
-	return e.Diagnostic.Code + ": " + e.Diagnostic.Message
-}
+func (e *DiagnosticError) Error() string { return e.Diagnostic.text() }
 
 // StateError is a stable graph lifecycle or reverse-path error.
 type StateError struct {
@@ -186,6 +232,7 @@ type groupOptions struct {
 type App struct {
 	mu               sync.RWMutex
 	logger           *slog.Logger
+	errorHandler     func(*Ctx, error)
 	middleware       []Middleware
 	declarations     []declaration
 	diagnostics      []Diagnostic
@@ -220,13 +267,64 @@ func New(options ...Option) (*App, error) {
 	return a, nil
 }
 
-// WithLogger installs an application-owned logger.
+// WithLogger sets the logger for Frank's events. Without it, Frank discards
+// every event.
+//
+// Frank logs one handler_error event for each error a handler returns. The
+// event records whether the response had started (committed), whether the error
+// is a valid [Failure] (class), the status and failure code, the request
+// method and the matched route pattern. It leaves out the URL and the error
+// text, because both can hold private data. To log the cause, use
+// [WithErrorHandler].
 func WithLogger(logger *slog.Logger) Option {
 	return func(a *App) error {
 		if logger == nil {
 			return &StateError{Code: string(StateInvalid), Message: "logger must not be nil"}
 		}
 		a.logger = logger
+		return nil
+	}
+}
+
+// WithErrorHandler sets a function that decides what visitors see when a
+// handler fails. It is also the place to log the cause.
+//
+// Frank calls handle once for each non-nil error that a handler returns, after
+// it logs handler_error. The error is the one the handler returned, so
+// [errors.Is] and [errors.As] work. The Ctx is new and holds the request that
+// Frank gave the handler. Requests can fail at the same time, so handle must be
+// safe to call concurrently.
+//
+// What visitors get depends on what handle does:
+//   - If handle writes a response, visitors get that response.
+//   - If handle writes nothing, Frank sends its usual JSON. Headers that handle
+//     sets stay on that response, except Content-Type, Content-Length and
+//     Content-Encoding.
+//   - If the response had already started when the handler returned, handle
+//     can't change it. Writes return an error, and header changes are ignored.
+//
+// Before calling handle, Frank removes any Content-Length and Content-Encoding
+// that the failed handler set, because they describe a body that was never
+// sent. Its other headers stay. If the handler might have set Cache-Control,
+// Content-Disposition or ETag, set or delete them in handle. A leftover
+// Content-Disposition can make a browser download the error page.
+//
+// Frank sees only what the handler wrote. If middleware starts the response
+// before it calls the handler, Frank can't tell, and adds the output of handle
+// or its own JSON to that response. Middleware should leave the response
+// unstarted when it calls the next handler.
+//
+// The status in handler_error is Frank's own reading of the error. It isn't
+// the status that handle sends.
+//
+// Frank doesn't call handle for panics, for errors inside middleware, or for
+// the built-in 404s, 405s and redirects.
+func WithErrorHandler(handle func(c *Ctx, err error)) Option {
+	return func(a *App) error {
+		if handle == nil {
+			return &StateError{Code: string(StateInvalid), Message: "error handler must not be nil"}
+		}
+		a.errorHandler = handle
 		return nil
 	}
 }
@@ -298,7 +396,11 @@ func patternValid(pattern string) (valid bool) {
 	return validatePattern(pattern)
 }
 
-// Use adds app middleware.
+// Use adds app middleware. It wraps each declared route, not the router.
+//
+// It doesn't run on the built-in 404s and 405s, or on redirects such as an
+// added trailing slash. To cover those too, wrap the built App, for example
+// secureHeaders(app).
 func (a *App) Use(middleware ...Middleware) error {
 	if a == nil {
 		return &StateError{Code: string(StateInvalid), Message: "nil app"}
@@ -313,7 +415,7 @@ func (a *App) Use(middleware ...Middleware) error {
 	}
 	for _, m := range middleware {
 		if m == nil {
-			return a.declarationError(DiagnosticNilMiddleware, "middleware must not be nil", callerSource(2))
+			return a.declarationError(DiagnosticNilMiddleware, "app middleware must not be nil", callerSource(2))
 		}
 	}
 	a.middleware = append(a.middleware, middleware...)
@@ -338,31 +440,32 @@ func (a *App) handle(method, pattern string, h Handler, pathPrefix, namePrefix s
 	if a.frozen {
 		return &StateError{Code: string(StateGraphFrozen), Message: "graph is frozen"}
 	}
+	effective := pathPrefix + pattern
+	key := method + " " + effective
 	if h == nil {
-		return a.declarationError(DiagnosticNilHandler, "handler must not be nil", source)
+		return a.declarationError(DiagnosticNilHandler, fmt.Sprintf("handler for route %q must not be nil", key), source)
 	}
 	if !validMethod(method) {
-		return a.declarationError(DiagnosticInvalidMethod, "method must be an RFC 9110 token", source)
+		return a.declarationError(DiagnosticInvalidMethod, fmt.Sprintf("method %q for pattern %q must be an RFC 9110 token", method, effective), source)
 	}
 	if pathPrefix != "" && !strings.HasPrefix(pattern, "/") {
-		return a.declarationError(DiagnosticInvalidPattern, "grouped pattern must begin with a slash", source)
+		return a.declarationError(DiagnosticInvalidPattern, fmt.Sprintf("pattern %q in group %q must begin with a slash", pattern, pathPrefix), source)
 	}
-	effective := pathPrefix + pattern
 	if !patternValid(effective) {
-		return a.declarationError(DiagnosticInvalidPattern, "pattern must be a path-only ServeMux pattern", source)
+		return a.declarationError(DiagnosticInvalidPattern, fmt.Sprintf("pattern %q must be a path-only ServeMux pattern", effective), source)
 	}
 	o := routeOptions{}
 	for i, option := range options {
 		if option == nil {
-			return a.declarationError(DiagnosticInvalidState, "nil route option", source)
+			return a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for route %q must not be nil", key), source)
 		}
 		if err := option(&o); err != nil {
-			return fmt.Errorf("apply route option %d: %w", i, a.declarationError(DiagnosticInvalidState, "invalid route option", source))
+			return fmt.Errorf("apply route option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for route %q is invalid", key), source))
 		}
 	}
 	for _, m := range append(slices.Clone(groupMiddleware), o.middleware...) {
 		if m == nil {
-			return a.declarationError(DiagnosticNilMiddleware, "middleware must not be nil", source)
+			return a.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for route %q must not be nil", key), source)
 		}
 	}
 	name := o.name
@@ -416,20 +519,20 @@ func (a *App) Group(prefix string, options ...GroupOption) (*Group, error) {
 	}
 	source := callerSource(2)
 	if prefix == "" || !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.ContainsAny(prefix, "{}?# \t\r\n") || !patternValid(prefix+"/") {
-		return nil, a.declarationError(DiagnosticInvalidGroupPrefix, "group prefix must be a static path without trailing slash", source)
+		return nil, a.declarationError(DiagnosticInvalidGroupPrefix, fmt.Sprintf("group prefix %q must be a static path without trailing slash", prefix), source)
 	}
 	o := groupOptions{}
 	for i, option := range options {
 		if option == nil {
-			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, "nil group option", source))
+			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for group %q must not be nil", prefix), source))
 		}
 		if err := option(&o); err != nil {
-			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, "invalid group option", source))
+			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for group %q is invalid", prefix), source))
 		}
 	}
 	for _, m := range o.middleware {
 		if m == nil {
-			return nil, a.declarationError(DiagnosticNilMiddleware, "middleware must not be nil", source)
+			return nil, a.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for group %q must not be nil", prefix), source)
 		}
 	}
 	a.revision++
@@ -448,7 +551,7 @@ func (g *Group) Use(middleware ...Middleware) error {
 	}
 	for _, m := range middleware {
 		if m == nil {
-			return g.app.declarationError(DiagnosticNilMiddleware, "middleware must not be nil", callerSource(2))
+			return g.app.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for group %q must not be nil", g.prefix), callerSource(2))
 		}
 	}
 	g.middleware = append(g.middleware, middleware...)
@@ -515,15 +618,15 @@ func (a *App) Build() error {
 	mux := http.NewServeMux()
 	for _, d := range a.declarations {
 		key := d.route.Method + " " + d.route.Pattern
-		_, duplicateRoute := seenRoute[key]
+		first, duplicateRoute := seenRoute[key]
 		if duplicateRoute {
-			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateRoute), Message: "duplicate method and pattern", Source: d.route.Source, Order: d.route.Order})
+			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateRoute), Message: fmt.Sprintf("route %q is already declared%s", key, at(first.Source)), Source: d.route.Source, Order: d.route.Order})
 		} else {
 			seenRoute[key] = d.route
 		}
 		if d.route.Name != "" {
-			if _, ok := seenName[d.route.Name]; ok {
-				diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateName), Message: "duplicate route name", Source: d.route.Source, Order: d.route.Order})
+			if first, ok := seenName[d.route.Name]; ok {
+				diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateName), Message: fmt.Sprintf("route name %q is already used%s", d.route.Name, at(first.Source)), Source: d.route.Source, Order: d.route.Order})
 			} else {
 				seenName[d.route.Name] = d.route
 			}
@@ -531,13 +634,13 @@ func (a *App) Build() error {
 		if duplicateRoute {
 			continue
 		}
-		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.serveHandler(w, r, d.handler) }))
+		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.serveHandler(w, r, d.handler, d.route.Pattern) }))
 		chain := append(slices.Clone(a.middleware), d.middleware...)
 		for i := len(chain) - 1; i >= 0; i-- {
 			h = chain[i](h)
 		}
 		if err := safeMuxHandle(mux, key, h); err != nil {
-			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticRouteConflict), Message: "route conflicts with another pattern", Source: d.route.Source, Order: d.route.Order})
+			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticRouteConflict), Message: fmt.Sprintf("route %q conflicts with another pattern", key), Source: d.route.Source, Order: d.route.Order})
 		}
 	}
 	sort.SliceStable(diagnostics, func(i, j int) bool { return diagLess(diagnostics[i], diagnostics[j]) })
@@ -569,6 +672,13 @@ func (a *App) Build() error {
 	a.frozen = true
 	a.buildErr = nil
 	return nil
+}
+
+func at(source Source) string {
+	if location := source.short(); location != "" {
+		return " at " + location
+	}
+	return ""
 }
 
 func safeMuxHandle(mux *http.ServeMux, pattern string, h http.Handler) (err error) {
@@ -634,15 +744,19 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.ServeHTTP(w, r)
 }
 
-func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler) {
-	tw := &trackingWriter{ResponseWriter: w}
+func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler, pattern string) {
+	tw := &trackingWriter{ResponseWriter: w, finalOnly: a.errorHandler != nil}
+	var saved http.Header
+	if a.errorHandler != nil {
+		saved = saveBodyHeaders(w.Header())
+	}
 	err := h(&Ctx{Response: tw, Request: r})
 	if err == nil {
 		return
 	}
 	status, code, message := 500, "internal_error", "Internal Server Error"
 	var failure *Failure
-	known := errors.As(err, &failure) && failure.Status >= 400 && failure.Status <= 599 && failure.Code != "" && failure.Public != ""
+	known := errors.As(err, &failure) && failure != nil && failure.Status >= 400 && failure.Status <= 599 && failure.Code != "" && failure.Public != ""
 	if known {
 		status, code, message = failure.Status, failure.Code, failure.Public
 	}
@@ -650,7 +764,19 @@ func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler) {
 	if known {
 		class = handlerClassKnown
 	}
-	a.logger.ErrorContext(r.Context(), "handler_error", "committed", tw.committed, "class", string(class), "status", status, "code", map[bool]string{true: code, false: ""}[known])
+	a.logger.ErrorContext(r.Context(), "handler_error", "committed", tw.committed, "class", string(class), "status", status, "code", map[bool]string{true: code, false: ""}[known], "method", r.Method, "route_pattern", pattern)
+	if a.errorHandler != nil {
+		var response http.ResponseWriter = tw
+		if tw.committed {
+			response = &sealedWriter{header: tw.Header().Clone()}
+		} else {
+			restoreBodyHeaders(w.Header(), saved)
+		}
+		a.errorHandler(&Ctx{Response: response, Request: r}, err)
+		if !tw.committed {
+			restoreBodyHeaders(w.Header(), saved)
+		}
+	}
 	if tw.committed {
 		return
 	}
@@ -677,14 +803,49 @@ const (
 	handlerClassUnknown handlerClass = "unknown"
 )
 
+var bodyHeaders = [...]string{"Content-Length", "Content-Encoding"}
+
+func saveBodyHeaders(header http.Header) http.Header {
+	saved := http.Header{}
+	for _, key := range bodyHeaders {
+		if values, ok := header[key]; ok {
+			saved[key] = slices.Clone(values)
+		}
+	}
+	return saved
+}
+
+func restoreBodyHeaders(header, saved http.Header) {
+	for _, key := range bodyHeaders {
+		if values, ok := saved[key]; ok {
+			header[key] = slices.Clone(values)
+		} else {
+			delete(header, key)
+		}
+	}
+}
+
+var errResponseStarted = errors.New("response already started")
+
+type sealedWriter struct{ header http.Header }
+
+func (w *sealedWriter) Header() http.Header       { return w.header }
+func (w *sealedWriter) Write([]byte) (int, error) { return 0, errResponseStarted }
+func (w *sealedWriter) WriteHeader(int)           {}
+
 type trackingWriter struct {
 	http.ResponseWriter
 	committed bool
+
+	finalOnly bool
 }
 
 func (w *trackingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *trackingWriter) WriteHeader(status int) {
-	w.committed = true
+	informational := status >= 100 && status <= 199 && status != http.StatusSwitchingProtocols
+	if !w.finalOnly || !informational {
+		w.committed = true
+	}
 	w.ResponseWriter.WriteHeader(status)
 }
 func (w *trackingWriter) Write(p []byte) (int, error) {
@@ -692,21 +853,36 @@ func (w *trackingWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 func (w *trackingWriter) Flush() {
+	before := w.committed
 	w.committed = true
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
+		return
 	}
+	w.flushUnsupported(before)
 }
 func (w *trackingWriter) FlushError() error {
+	before := w.committed
 	w.committed = true
 	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
-		return f.FlushError()
+		err := f.FlushError()
+		if errors.Is(err, http.ErrNotSupported) {
+			w.flushUnsupported(before)
+		}
+		return err
 	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 		return nil
 	}
+	w.flushUnsupported(before)
 	return http.ErrNotSupported
+}
+
+func (w *trackingWriter) flushUnsupported(before bool) {
+	if w.finalOnly {
+		w.committed = before
+	}
 }
 func (w *trackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	h, ok := w.ResponseWriter.(http.Hijacker)

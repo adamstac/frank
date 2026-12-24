@@ -3,12 +3,21 @@ package frank_test
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"html/template"
+	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -411,5 +420,830 @@ func TestGroupMiddlewareIsCapturedAtDeclaration(t *testing.T) {
 	}
 	if err := zero.Get("/x", ok); code(err) != string(frank.StateInvalid) {
 		t.Fatalf("zero-value group Get: %v", err)
+	}
+}
+
+func ExampleWithErrorHandler() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+	page := template.Must(template.New("error").Parse("<h1>{{.}}</h1>\n"))
+	app, err := frank.New(frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+		logger.ErrorContext(c.Request.Context(), "request failed", "error", err)
+		status, message := http.StatusInternalServerError, "Something went wrong"
+		var failure *frank.Failure
+		if errors.As(err, &failure) && failure.Status >= 400 && failure.Status <= 599 {
+			status, message = failure.Status, failure.Public
+		}
+		c.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
+		c.Response.WriteHeader(status)
+		if err := page.Execute(c.Response, message); err != nil {
+			logger.ErrorContext(c.Request.Context(), "error page not sent", "error", err)
+		}
+	}))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	if err := errors.Join(
+		app.Get("/songs", func(*frank.Ctx) error { return errors.New("open songs.db: disk full") }),
+		app.Get("/songs/{id}", func(*frank.Ctx) error {
+			return &frank.Failure{Status: http.StatusNotFound, Code: "no_song", Public: "No such song"}
+		}),
+		app.Build(),
+	); err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, path := range []string{"/songs", "/songs/7"} {
+		recorder := httptest.NewRecorder()
+		app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		fmt.Print(recorder.Code, " ", recorder.Body)
+	}
+
+	// Output:
+	// level=ERROR msg="request failed" error="open songs.db: disk full"
+	// 500 <h1>Something went wrong</h1>
+	// level=ERROR msg="request failed" error="No such song"
+	// 404 <h1>No such song</h1>
+}
+
+var errPrivate = errors.New("private-cause")
+
+func failingApp(t *testing.T, options ...frank.Option) *frank.App {
+	t.Helper()
+	app, err := frank.New(options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := app.Group("/group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := func(*frank.Ctx) error { return fmt.Errorf("load: %w", errPrivate) }
+	known := func(*frank.Ctx) error {
+		return fmt.Errorf("find: %w", &frank.Failure{Status: 404, Code: "no_song", Public: "No such song", Cause: errPrivate})
+	}
+	if err := errors.Join(
+		app.Get("/unknown", unknown),
+		app.Get("/known", known),
+		group.Get("/unknown/{id}", unknown),
+		group.Get("/known/{id}", known),
+		app.Get("/invalid", func(*frank.Ctx) error { return &frank.Failure{Status: 200, Code: "x", Public: "x", Cause: errPrivate} }),
+		app.Get("/headers", func(c *frank.Ctx) error {
+			c.Response.Header().Set("X-Handler", "1")
+			c.Response.Header().Set("Content-Type", "text/plain")
+			return errPrivate
+		}),
+		app.Get("/status", func(c *frank.Ctx) error {
+			c.Response.WriteHeader(http.StatusAccepted)
+			return errPrivate
+		}),
+		app.Get("/written", func(c *frank.Ctx) error {
+			if _, err := io.WriteString(c.Response, "partial"); err != nil {
+				return err
+			}
+			return errPrivate
+		}),
+		app.Get("/flushed", func(c *frank.Ctx) error {
+			if err := http.NewResponseController(c.Response).Flush(); err != nil {
+				return err
+			}
+			return errPrivate
+		}),
+		app.Get("/trailer", func(c *frank.Ctx) error {
+			c.Response.Header().Set("Trailer", "X-Sum")
+			if _, err := io.WriteString(c.Response, "partial"); err != nil {
+				return err
+			}
+			if err := http.NewResponseController(c.Response).Flush(); err != nil {
+				return err
+			}
+			c.Response.Header().Set("X-Sum", "handler")
+			return errPrivate
+		}),
+		app.Build(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+var dateHeader = regexp.MustCompile(`Date: [^\r]+`)
+
+func rawResponse(t *testing.T, app http.Handler, method, path string) string {
+	t.Helper()
+	server := httptest.NewServer(app)
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n", method, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dateHeader.ReplaceAllString(string(raw), "Date: X")
+}
+
+const (
+	unknownBody = "{\"code\":\"internal_error\",\"message\":\"Internal Server Error\"}\n"
+	knownBody   = "{\"code\":\"no_song\",\"message\":\"No such song\"}\n"
+	unknownHead = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/problem+json\r\nDate: X\r\nContent-Length: 60\r\nConnection: close\r\n\r\n"
+	knownHead   = "HTTP/1.1 404 Not Found\r\nContent-Type: application/problem+json\r\nDate: X\r\nContent-Length: 44\r\nConnection: close\r\n\r\n"
+)
+
+var defaultResponses = []struct {
+	path, head, body string
+	started          bool
+}{
+	{"/unknown", unknownHead, unknownBody, false},
+	{"/known", knownHead, knownBody, false},
+	{"/group/unknown/7", unknownHead, unknownBody, false},
+	{"/group/known/7", knownHead, knownBody, false},
+	{"/invalid", unknownHead, unknownBody, false},
+	{"/headers", strings.Replace(unknownHead, "Date: X", "X-Handler: 1\r\nDate: X", 1), unknownBody, false},
+	{"/status", "HTTP/1.1 202 Accepted\r\nDate: X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", true},
+	{"/written", "HTTP/1.1 200 OK\r\nDate: X\r\nContent-Length: 7\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n", "partial", true},
+	{"/flushed", "HTTP/1.1 200 OK\r\nDate: X\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n", "0\r\n\r\n", true},
+	{"/trailer", "HTTP/1.1 200 OK\r\nTrailer: X-Sum\r\nDate: X\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n", "7\r\npartial\r\n0\r\nX-Sum: handler\r\n\r\n", true},
+}
+
+func TestDefaultHandlerErrorResponses(t *testing.T) {
+	for _, tc := range defaultResponses {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(method+tc.path, func(t *testing.T) {
+				want := tc.head + tc.body
+				if method == http.MethodHead {
+					want = headResponse(want)
+				}
+				if got := rawResponse(t, failingApp(t), method, tc.path); got != want {
+					t.Errorf("no error handler:\n got %q\nwant %q", got, want)
+				}
+				calls := 0
+				quiet := frank.WithErrorHandler(func(*frank.Ctx, error) { calls++ })
+				if got := rawResponse(t, failingApp(t, quiet), method, tc.path); got != want {
+					t.Errorf("quiet error handler:\n got %q\nwant %q", got, want)
+				}
+				if calls != 1 {
+					t.Errorf("error handler ran %d times, want 1", calls)
+				}
+			})
+		}
+	}
+}
+
+func headResponse(raw string) string {
+	head, _, _ := strings.Cut(raw, "\r\n\r\n")
+	head = strings.Replace(head, "\r\nContent-Length: 0", "", 1)
+	return strings.Replace(head, "\r\nTransfer-Encoding: chunked", "", 1) + "\r\n\r\n"
+}
+
+func TestErrorHandlerCannotChangeStartedResponse(t *testing.T) {
+	for _, tc := range defaultResponses {
+		if !tc.started {
+			continue
+		}
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(method+tc.path, func(t *testing.T) {
+				calls := 0
+				tamper := frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+					calls++
+					if !errors.Is(err, errPrivate) {
+						t.Errorf("error = %v, want the handler's error", err)
+					}
+					w := c.Response
+					w.Header().Set("X-Sum", "hook")
+					w.Header().Set("X-Hook", "1")
+					w.Header().Set(http.TrailerPrefix+"X-Late", "1")
+					if w.Header().Get("X-Hook") != "1" {
+						t.Error("Header returned a different map on the second call")
+					}
+					w.WriteHeader(http.StatusTeapot)
+					for range 2 {
+						if n, err := io.WriteString(w, "hook"); n != 0 || err == nil {
+							t.Errorf("Write = %d, %v; want 0 and an error", n, err)
+						}
+					}
+					if _, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
+						t.Error("the writer unwraps")
+					}
+					if _, ok := w.(http.Flusher); ok {
+						t.Error("the writer flushes")
+					}
+					control := http.NewResponseController(w)
+					if err := control.Flush(); !errors.Is(err, http.ErrNotSupported) {
+						t.Errorf("Flush = %v, want ErrNotSupported", err)
+					}
+					if err := control.EnableFullDuplex(); !errors.Is(err, http.ErrNotSupported) {
+						t.Errorf("EnableFullDuplex = %v, want ErrNotSupported", err)
+					}
+					if conn, _, err := control.Hijack(); !errors.Is(err, http.ErrNotSupported) {
+						t.Errorf("Hijack = %v, want ErrNotSupported", err)
+						if err == nil {
+							if err := conn.Close(); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+				})
+				got := rawResponse(t, failingApp(t, tamper), method, tc.path)
+				if want := rawResponse(t, failingApp(t), method, tc.path); got != want {
+					t.Errorf("response changed:\n got %q\nwant %q", got, want)
+				}
+				if calls != 1 {
+					t.Errorf("error handler ran %d times, want 1", calls)
+				}
+			})
+		}
+	}
+}
+
+func TestErrorHandlerSeesStartedHeaders(t *testing.T) {
+	var got string
+	app := failingApp(t, frank.WithErrorHandler(func(c *frank.Ctx, _ error) { got = c.Response.Header().Get("X-Sum") }))
+	app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/trailer", nil))
+	if got != "handler" {
+		t.Fatalf("X-Sum = %q, want the value the handler set", got)
+	}
+}
+
+func TestErrorHandlerResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		handle func(*frank.Ctx) error
+		want   string
+	}{
+		{"write", func(c *frank.Ctx) error {
+			sorryHandler(c, nil)
+			return nil
+		}, sorryResponse},
+		{"status only", func(c *frank.Ctx) error {
+			c.Response.WriteHeader(http.StatusNoContent)
+			return nil
+		}, "HTTP/1.1 204 No Content\r\nDate: X\r\nConnection: close\r\n\r\n"},
+		{"flush", func(c *frank.Ctx) error {
+			return http.NewResponseController(c.Response).Flush()
+		}, "HTTP/1.1 200 OK\r\nDate: X\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
+	} {
+		for _, path := range []string{"/unknown", "/known", "/group/unknown/7", "/group/known/7"} {
+			t.Run(tc.name+path, func(t *testing.T) {
+				app := failingApp(t, frank.WithErrorHandler(func(c *frank.Ctx, _ error) {
+					if err := tc.handle(c); err != nil {
+						t.Error(err)
+					}
+				}))
+				if got := rawResponse(t, app, http.MethodGet, path); got != tc.want {
+					t.Errorf("GET:\n got %q\nwant %q", got, tc.want)
+				}
+				if got, want := rawResponse(t, app, http.MethodHead, path), headResponse(tc.want); got != want {
+					t.Errorf("HEAD:\n got %q\nwant %q", got, want)
+				}
+			})
+		}
+	}
+	t.Run("headers only", func(t *testing.T) {
+		app := failingApp(t, frank.WithErrorHandler(func(c *frank.Ctx, _ error) {
+			c.Response.Header().Set("Content-Type", "text/html")
+			c.Response.Header().Set("Retry-After", "9")
+		}))
+		want := strings.Replace(unknownHead, "Date: X", "Retry-After: 9\r\nDate: X", 1) + unknownBody
+		if got := rawResponse(t, app, http.MethodGet, "/unknown"); got != want {
+			t.Errorf("got %q\nwant %q", got, want)
+		}
+	})
+}
+
+const sorryPage = "<h1>Sorry</h1>"
+
+const sorryResponse = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nDate: X\r\nContent-Length: 14\r\nConnection: close\r\n\r\n" + sorryPage
+
+func sorryHandler(c *frank.Ctx, _ error) {
+	c.Response.Header().Set("Content-Type", "text/html")
+	c.Response.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = io.WriteString(c.Response, sorryPage)
+}
+
+func oneRoute(t *testing.T, h frank.Handler, options ...frank.Option) *frank.App {
+	t.Helper()
+	app, err := frank.New(options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(app.Get("/{$}", h), app.Build()); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+func TestErrorHandlerDropsAbandonedBodyHeaders(t *testing.T) {
+	abandon := func(c *frank.Ctx) error {
+		c.Response.Header().Set("Content-Length", "5")
+		c.Response.Header().Set("Content-Encoding", "gzip")
+		c.Response.Header().Set("Retry-After", "9")
+		return errPrivate
+	}
+	quiet := func(c *frank.Ctx, _ error) {
+		if got := c.Response.Header()["Content-Length"]; got != nil {
+			t.Errorf("the error handler saw Content-Length %q", got)
+		}
+		c.Response.Header().Set("Content-Length", "3")
+		c.Response.Header().Set("Content-Encoding", "br")
+	}
+	outer := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "outer")
+			next.ServeHTTP(w, r)
+		})
+	}
+	retry := func(response string) string {
+		return strings.Replace(response, "Date: X", "Retry-After: 9\r\nDate: X", 1)
+	}
+	encoded := func(response string) string {
+		return strings.Replace(response, "Content-Type", "Content-Encoding: outer\r\nContent-Type", 1)
+	}
+	for _, tc := range []struct {
+		name string
+		app  http.Handler
+		want string
+	}{
+		{"writes", oneRoute(t, abandon, frank.WithErrorHandler(sorryHandler)), retry(sorryResponse)},
+		{"quiet", oneRoute(t, abandon, frank.WithErrorHandler(quiet)), retry(unknownHead + unknownBody)},
+		{"outer value, writes", outer(oneRoute(t, abandon, frank.WithErrorHandler(sorryHandler))), encoded(retry(sorryResponse))},
+		{"outer value, quiet", outer(oneRoute(t, abandon, frank.WithErrorHandler(quiet))), encoded(retry(unknownHead + unknownBody))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rawResponse(t, tc.app, http.MethodGet, "/"); got != tc.want {
+				t.Errorf("GET:\n got %q\nwant %q", got, tc.want)
+			}
+			if got, want := rawResponse(t, tc.app, http.MethodHead, "/"), headResponse(tc.want); got != want {
+				t.Errorf("HEAD:\n got %q\nwant %q", got, want)
+			}
+		})
+	}
+}
+
+func hideFlush(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
+	})
+}
+
+func refuseFlush(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(refusingWriter{w}, r)
+	})
+}
+
+type refusingWriter struct{ http.ResponseWriter }
+
+func (refusingWriter) FlushError() error { return fmt.Errorf("wrapped: %w", http.ErrNotSupported) }
+
+const (
+	emptyOK    = "HTTP/1.1 200 OK\r\nDate: X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	earlyHints = "HTTP/1.1 103 Early Hints\r\n\r\n"
+)
+
+var abandonedStarts = []struct {
+	name    string
+	wrap    func(http.Handler) http.Handler
+	handler frank.Handler
+	prefix  string
+}{
+	{"FlushError", hideFlush, flushThenFail, ""},
+	{"refused FlushError", refuseFlush, flushThenFail, ""},
+	{"Flush", hideFlush, func(c *frank.Ctx) error {
+		c.Response.(http.Flusher).Flush()
+		return errPrivate
+	}, ""},
+	{"103", func(next http.Handler) http.Handler { return next }, func(c *frank.Ctx) error {
+		c.Response.WriteHeader(http.StatusEarlyHints)
+		return errPrivate
+	}, earlyHints},
+}
+
+func flushThenFail(c *frank.Ctx) error { return http.NewResponseController(c.Response).Flush() }
+
+func TestAbandonedStartsWithErrorHandler(t *testing.T) {
+	for _, tc := range abandonedStarts {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			app := oneRoute(t, tc.handler, frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))), frank.WithErrorHandler(sorryHandler))
+			if got, want := rawResponse(t, tc.wrap(app), http.MethodGet, "/"), tc.prefix+sorryResponse; got != want {
+				t.Errorf("writes:\n got %q\nwant %q", got, want)
+			}
+			if got := events(t, &logs); len(got) != 1 || got[0]["committed"] != false {
+				t.Errorf("events = %v, want one uncommitted handler_error", got)
+			}
+
+			app = oneRoute(t, tc.handler, frank.WithErrorHandler(func(c *frank.Ctx, _ error) { _ = tc.handler(c) }))
+			if got, want := rawResponse(t, tc.wrap(app), http.MethodGet, "/"), tc.prefix+tc.prefix+unknownHead+unknownBody; got != want {
+				t.Errorf("quiet:\n got %q\nwant %q", got, want)
+			}
+		})
+	}
+}
+
+func TestAbandonedStartsWithoutErrorHandler(t *testing.T) {
+	for _, tc := range abandonedStarts {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := rawResponse(t, tc.wrap(oneRoute(t, tc.handler)), http.MethodGet, "/"), tc.prefix+emptyOK; got != want {
+				t.Errorf("got %q\nwant %q", got, want)
+			}
+		})
+	}
+	t.Run("body headers", func(t *testing.T) {
+		app := oneRoute(t, func(c *frank.Ctx) error {
+			c.Response.Header().Set("Content-Encoding", "gzip")
+			return errPrivate
+		})
+		want := strings.Replace(unknownHead, "Content-Type", "Content-Encoding: gzip\r\nContent-Type", 1) + unknownBody
+		if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
+			t.Errorf("got %q\nwant %q", got, want)
+		}
+	})
+}
+
+func TestRealStartsStayStarted(t *testing.T) {
+	for name, handler := range map[string]frank.Handler{
+		"write then flush": func(c *frank.Ctx) error {
+			if _, err := io.WriteString(c.Response, "partial"); err != nil {
+				return err
+			}
+			c.Response.(http.Flusher).Flush()
+			return flushThenFail(c)
+		},
+		"103 then status": func(c *frank.Ctx) error {
+			c.Response.WriteHeader(http.StatusEarlyHints)
+			c.Response.WriteHeader(http.StatusAccepted)
+			return errPrivate
+		},
+		"101": func(c *frank.Ctx) error {
+			c.Response.WriteHeader(http.StatusSwitchingProtocols)
+			return errPrivate
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := rawResponse(t, hideFlush(oneRoute(t, handler)), http.MethodGet, "/")
+			var logs bytes.Buffer
+			app := oneRoute(t, handler, frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))), frank.WithErrorHandler(sorryHandler))
+			if got := rawResponse(t, hideFlush(app), http.MethodGet, "/"); got != want {
+				t.Errorf("got %q\nwant %q", got, want)
+			}
+			if got := events(t, &logs); len(got) != 1 || got[0]["committed"] != true {
+				t.Errorf("events = %v, want one committed handler_error", got)
+			}
+		})
+	}
+}
+
+func TestErrorHandlerReceivesOriginalErrorAndRequest(t *testing.T) {
+	failure := &frank.Failure{Status: 404, Code: "no_song", Public: "No such song", Cause: errPrivate}
+	for name, returned := range map[string]error{"unknown": errPrivate, "known": failure, "joined": errors.Join(errPrivate, failure)} {
+		t.Run(name, func(t *testing.T) {
+			var got []error
+			app, err := frank.New(frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+				got = append(got, err)
+				if c.Param("id") != "7" {
+					t.Errorf("id = %q, want 7", c.Param("id"))
+				}
+				c.Response.WriteHeader(http.StatusTeapot)
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(
+				app.Get("/songs/{id}", func(c *frank.Ctx) error {
+
+					c.Request, c.Response = nil, nil
+					return returned
+				}),
+				app.Get("/fine", ok),
+				app.Build(),
+			); err != nil {
+				t.Fatal(err)
+			}
+			recorder := httptest.NewRecorder()
+			app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/songs/7", nil))
+			for _, path := range []string{"/fine", "/missing"} {
+				app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+			}
+			if len(got) != 1 || got[0] != returned || recorder.Code != http.StatusTeapot {
+				t.Fatalf("status %d, errors %v; want one call with the original error", recorder.Code, got)
+			}
+		})
+	}
+}
+
+func TestNilFailureIsUnknown(t *testing.T) {
+	var failure *frank.Failure
+	for name, returned := range map[string]error{
+		"plain": failure, "wrapped": fmt.Errorf("find: %w", failure), "joined": errors.Join(errPrivate, failure),
+	} {
+		for _, hook := range []string{"none", "quiet", "writes"} {
+			t.Run(name+"/"+hook, func(t *testing.T) {
+				var logs bytes.Buffer
+				calls := 0
+				options := []frank.Option{frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))}
+				want := unknownHead + unknownBody
+				if hook != "none" {
+					options = append(options, frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+						calls++
+						if !strings.Contains(err.Error(), "nil *frank.Failure returned as an error") {
+							t.Errorf("error text = %q", err.Error())
+						}
+						if got := errors.Is(err, errPrivate); got != (name == "joined") {
+							t.Errorf("errors.Is = %v", got)
+						}
+						if hook == "writes" {
+							sorryHandler(c, err)
+						}
+					}))
+				}
+				if hook == "writes" {
+					want = sorryResponse
+				}
+				app := oneRoute(t, func(*frank.Ctx) error { return returned }, options...)
+				if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
+					t.Errorf("got %q\nwant %q", got, want)
+				}
+				if got := events(t, &logs); len(got) != 1 || got[0]["class"] != "unknown" || got[0]["status"] != 500.0 {
+					t.Errorf("events = %v, want one unknown handler_error", got)
+				}
+				if hook != "none" && calls != 1 {
+					t.Errorf("error handler ran %d times, want 1", calls)
+				}
+			})
+		}
+	}
+}
+
+func events(t *testing.T, logs *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var decoded []map[string]any
+	for line := range strings.Lines(logs.String()) {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		delete(event, "time")
+		decoded = append(decoded, event)
+	}
+	return decoded
+}
+
+func TestHandlerErrorEvent(t *testing.T) {
+	for _, tc := range []struct {
+		method, path, pattern, class, code string
+		status                             float64
+		committed                          bool
+	}{
+		{"GET", "/unknown", "/unknown", "unknown", "", 500, false},
+		{"HEAD", "/known", "/known", "known", "no_song", 404, false},
+		{"GET", "/group/unknown/private-id", "/group/unknown/{id}", "unknown", "", 500, false},
+		{"HEAD", "/group/known/private-id", "/group/known/{id}", "known", "no_song", 404, false},
+		{"GET", "/trailer", "/trailer", "unknown", "", 500, true},
+	} {
+		for _, hook := range []string{"none", "quiet", "writes"} {
+			t.Run(tc.method+tc.path+"/"+hook, func(t *testing.T) {
+				var logs bytes.Buffer
+				options := []frank.Option{frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))}
+				if hook != "none" {
+					options = append(options, frank.WithErrorHandler(func(c *frank.Ctx, _ error) {
+						if !strings.Contains(logs.String(), "handler_error") {
+							t.Error("the error handler ran before handler_error was logged")
+						}
+						if hook == "writes" {
+							c.Response.WriteHeader(http.StatusTeapot)
+						}
+					}))
+				}
+				app := failingApp(t, options...)
+				app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tc.method, tc.path+"?token=private-query", nil))
+				got := events(t, &logs)
+				want := map[string]any{
+					"level": "ERROR", "msg": "handler_error", "committed": tc.committed, "class": tc.class,
+					"status": tc.status, "code": tc.code, "method": tc.method, "route_pattern": tc.pattern,
+				}
+				if len(got) != 1 || !maps.Equal(got[0], want) {
+					t.Fatalf("events = %v, want only %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestHandlerErrorEventUsesDeclaredPattern(t *testing.T) {
+	var logs bytes.Buffer
+	app, _ := frank.New(frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
+	_ = app.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Pattern = "changed"
+			next.ServeHTTP(w, r)
+		})
+	})
+	_ = app.Get("/songs/{id}", func(*frank.Ctx) error { return errPrivate })
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/songs/7", nil))
+	if got := events(t, &logs); len(got) != 1 || got[0]["route_pattern"] != "/songs/{id}" {
+		t.Fatalf("events = %v, want the declared pattern", got)
+	}
+}
+
+func TestPanickingErrorHandlerKeepsEvent(t *testing.T) {
+	var logs bytes.Buffer
+	app := failingApp(t,
+		frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))),
+		frank.WithErrorHandler(func(*frank.Ctx, error) { panic("hook") }))
+	func() {
+		defer func() {
+			if recover() != "hook" {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/unknown", nil))
+	}()
+	if got := events(t, &logs); len(got) != 1 || got[0]["msg"] != "handler_error" {
+		t.Fatalf("events = %v, want one handler_error", got)
+	}
+}
+
+func TestConcurrentErrorHandlerCalls(t *testing.T) {
+	const requests = 50
+	var logs bytes.Buffer
+	app, _ := frank.New(
+		frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))),
+		frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+			_, _ = fmt.Fprintf(c.Response, "%s %v", c.Param("id"), err)
+		}))
+	_ = app.Get("/{id}", func(c *frank.Ctx) error { return errors.New("failed " + c.Param("id")) })
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recorder := httptest.NewRecorder()
+			app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/%d", i), nil))
+			if want := fmt.Sprintf("%d failed %d", i, i); recorder.Body.String() != want {
+				t.Errorf("body = %q, want %q", recorder.Body, want)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := strings.Count(logs.String(), `"msg":"handler_error"`); got != requests {
+		t.Fatalf("%d handler_error events, want %d", got, requests)
+	}
+}
+
+func TestErrorHandlerRunsForCanceledRequests(t *testing.T) {
+	for _, path := range []string{"/unknown", "/known", "/written"} {
+		t.Run(path, func(t *testing.T) {
+			var logs bytes.Buffer
+			calls := 0
+			app := failingApp(t,
+				frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))),
+				frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+					calls++
+					if !errors.Is(c.Request.Context().Err(), context.Canceled) || !errors.Is(err, errPrivate) {
+						t.Errorf("context %v, error %v; want the canceled request and the original error", c.Request.Context().Err(), err)
+					}
+				}))
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			app.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+			if got := events(t, &logs); calls != 1 || len(got) != 1 {
+				t.Fatalf("%d calls, events %v; want one of each", calls, got)
+			}
+		})
+	}
+}
+
+func TestNilErrorHandlerRejected(t *testing.T) {
+	app, err := frank.New(frank.WithErrorHandler(nil))
+	var state *frank.StateError
+	if app != nil || !errors.As(err, &state) || state.Code != string(frank.StateInvalid) || state.Message != "error handler must not be nil" {
+		t.Fatalf("New = %v, %v; want invalid_state", app, err)
+	}
+}
+
+func TestBuildErrorListsDiagnostics(t *testing.T) {
+	app, _ := frank.New()
+	_, _, line, _ := runtime.Caller(0)
+	_ = app.Get("/{x}", ok, frank.Name("song"))
+	_ = app.Get("/{y}", ok, frank.Name("song"))
+	_ = app.Get("/{x}", ok)
+	_ = app.Post("/{x}", nil)
+	at := func(offset int) string { return fmt.Sprintf("frank_test.go:%d", line+offset) }
+	want := "frank build failed with 4 diagnostics:\n" +
+		at(2) + `: duplicate_name: route name "song" is already used at ` + at(1) + "\n" +
+		at(2) + `: route_conflict: route "GET /{y}" conflicts with another pattern` + "\n" +
+		at(3) + `: duplicate_route: route "GET /{x}" is already declared at ` + at(1) + "\n" +
+		at(4) + `: nil_handler: handler for route "POST /{x}" must not be nil`
+	if err := app.Build(); err == nil || err.Error() != want {
+		t.Fatalf("got:\n%v\nwant:\n%s", err, want)
+	}
+}
+
+func TestBuildErrorLength(t *testing.T) {
+	for _, tc := range []struct {
+		total      int
+		head, tail string
+	}{
+		{1, "frank build failed with 1 diagnostic:", ""},
+		{10, "frank build failed with 10 diagnostics:", ""},
+		{11, "frank build failed with 11 diagnostics:", "\nand 1 more in BuildError.Diagnostics"},
+		{15, "frank build failed with 15 diagnostics:", "\nand 5 more in BuildError.Diagnostics"},
+	} {
+		t.Run(fmt.Sprint(tc.total), func(t *testing.T) {
+			app, _ := frank.New()
+			for i := range tc.total {
+				_ = app.Get(fmt.Sprintf("bad\n%d", i), ok)
+			}
+			err := app.Build()
+			var build *frank.BuildError
+			if !errors.As(err, &build) || len(build.Diagnostics) != tc.total {
+				t.Fatalf("Build = %v, want all %d diagnostics", err, tc.total)
+			}
+			want := tc.head
+			for i := range min(tc.total, 10) {
+				want += fmt.Sprintf("\nfrank_test.go:%d: invalid_pattern: pattern \"bad\\n%d\" must be a path-only ServeMux pattern", build.Diagnostics[0].Source.Line, i)
+			}
+			if got := err.Error(); got != want+tc.tail {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, want+tc.tail)
+			}
+		})
+	}
+	if got := (&frank.BuildError{}).Error(); got != "frank build failed" {
+		t.Errorf("no diagnostics: %q", got)
+	}
+	unknown := &frank.BuildError{Diagnostics: []frank.Diagnostic{{Code: "code", Message: "message"}}}
+	if got := unknown.Error(); got != "frank build failed with 1 diagnostic:\ncode: message" {
+		t.Errorf("no source: %q", got)
+	}
+}
+
+func TestDeclarationErrorsNameTheFault(t *testing.T) {
+	app, _ := frank.New()
+	group, err := app.Group("/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupError := func(prefix string, options ...frank.GroupOption) error {
+		_, err := app.Group(prefix, options...)
+		return err
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{app.Get("/x", nil), `nil_handler: handler for route "GET /x" must not be nil`},
+		{group.Get("/x", nil), `nil_handler: handler for route "GET /api/x" must not be nil`},
+		{app.Handle("BAD METHOD", "/x", ok), `invalid_method: method "BAD METHOD" for pattern "/x" must be an RFC 9110 token`},
+		{app.Get("bad", ok), `invalid_pattern: pattern "bad" must be a path-only ServeMux pattern`},
+		{group.Get("/{", ok), `invalid_pattern: pattern "/api/{" must be a path-only ServeMux pattern`},
+		{group.Get("items", ok), `invalid_pattern: pattern "items" in group "/api" must begin with a slash`},
+		{app.Get("/x", ok, frank.RouteMiddleware(nil)), `nil_middleware: middleware for route "GET /x" must not be nil`},
+		{app.Get("/x", ok, nil), `invalid_state: option for route "GET /x" must not be nil`},
+		{app.Use(nil), `nil_middleware: app middleware must not be nil`},
+		{group.Use(nil), `nil_middleware: middleware for group "/api" must not be nil`},
+		{groupError("/api/"), `invalid_group_prefix: group prefix "/api/" must be a static path without trailing slash`},
+		{groupError("/new", frank.GroupMiddleware(nil)), `nil_middleware: middleware for group "/new" must not be nil`},
+		{groupError("/new", nil), `invalid_state: option for group "/new" must not be nil`},
+	} {
+		var declaration *frank.DiagnosticError
+		if !errors.As(tc.err, &declaration) {
+			t.Errorf("got %v, want a DiagnosticError: %s", tc.err, tc.want)
+			continue
+		}
+		if want := fmt.Sprintf("frank_test.go:%d: %s", declaration.Diagnostic.Source.Line, tc.want); declaration.Error() != want {
+			t.Errorf("got  %v\nwant %s", declaration, want)
+		}
+	}
+	_, _, line, _ := runtime.Caller(0)
+	err = app.Get("bad", ok)
+	if want := fmt.Sprintf("frank_test.go:%d: invalid_pattern: ", line+1); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("got %v, want the prefix %q", err, want)
+	}
+	unknown := &frank.DiagnosticError{Diagnostic: frank.Diagnostic{Code: "code", Message: "message"}}
+	if got := unknown.Error(); got != "code: message" {
+		t.Errorf("no source: %q", got)
 	}
 }
