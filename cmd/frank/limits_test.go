@@ -36,7 +36,7 @@ func TestLimitErrorsSayWhichStepAndWhatToDo(t *testing.T) {
 		{"build stderr", 1, processResult{stderrOverflow: true}, "stderr_overflow: go build wrote more than 4 MiB to stderr; run go build on the entrypoint to read it\n"},
 		{"run stdout", 2, processResult{stdoutOverflow: true}, "stdout_overflow: the entrypoint wrote more than 4 MiB to stdout" + only},
 		{"run stderr", 2, processResult{stderrOverflow: true}, "stderr_overflow: the entrypoint wrote more than 4 MiB to stderr" + only},
-		{"not an envelope", 3, processResult{}, "malformed_envelope: inspection adapter returned an invalid envelope\n" + entrypointHint},
+		{"not an envelope", 3, processResult{}, "malformed_envelope: inspection adapter returned an invalid envelope\n" + entrypointHint("frank", commandInspect)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkFailure(t, args, testDependencies(failAt(tc.call, tc.result)), 1, "frank: "+tc.want)
@@ -51,8 +51,8 @@ func TestEndedContextSaysWhy(t *testing.T) {
 	expired, cancelExpired := context.WithDeadline(context.Background(), time.Unix(0, 0))
 	defer cancelExpired()
 	for want, ctx := range map[string]context.Context{
-		"frank: child_timeout: the command was interrupted\n":             canceled,
-		"frank: child_timeout: the command took longer than 30 seconds\n": expired,
+		"frank: child_timeout: the command was interrupted\n":                        canceled,
+		"frank: child_timeout: the command took longer than 30 seconds; try again\n": expired,
 	} {
 		var stdout, stderr bytes.Buffer
 		if exit := run(ctx, args, &stdout, &stderr, offlineDependencies(t)); exit != 1 || stdout.Len() != 0 || stderr.String() != want {

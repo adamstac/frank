@@ -1,0 +1,59 @@
+{{define "form"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guestbook</title>
+</head>
+<body>
+  <h1>Guestbook</h1>
+  <form method="post" action="/">
+    <p>
+      <label for="name">Name</label><br>
+      <input id="name" name="name" autocomplete="name" value="{{.Entry.Name}}"
+        {{- if .NameError}} aria-invalid="true" aria-describedby="name-error"{{end}}>
+    </p>
+    {{with .NameError}}<p id="name-error">{{.}}</p>{{end}}
+    <p>
+      <label for="text">Message</label><br>
+      <input id="text" name="text" value="{{.Entry.Text}}"
+        {{- if .TextError}} aria-invalid="true" aria-describedby="text-error"{{end}}>
+    </p>
+    {{with .TextError}}<p id="text-error">{{.}}</p>{{end}}
+    <button>Sign the guestbook</button>
+  </form>
+  <h2>Messages</h2>
+  <ul>
+    {{range .Messages}}<li><strong>{{.Name}}</strong>: {{.Text}}</li>
+    {{else}}<li>No messages yet.</li>
+    {{end}}
+  </ul>
+</body>
+</html>{{end}}
+
+{{define "not-found"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page not found</title>
+</head>
+<body>
+  <h1>Page not found</h1>
+  <p><a href="/">Go to the guestbook</a></p>
+</body>
+</html>{{end}}
+
+{{define "error"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>That didn’t work</title>
+</head>
+<body>
+  <h1>That didn’t work</h1>
+  <p>{{.}}</p>
+  <p><a href="/">Go to the guestbook</a></p>
+</body>
+</html>{{end}}

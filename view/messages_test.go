@@ -43,8 +43,8 @@ func TestUnknownTemplateListsDefinedNames(t *testing.T) {
 		ask, want string
 	}{
 		{"file path", files, "templates/orders.html", `template "templates/orders.html" is not defined; did you mean "orders.html"?`},
-		{"empty name", files, "", `a template name is required`},
-		{"none defined", template.New(""), "x", `template "x" is not defined; no templates are defined`},
+		{"empty name", files, "", `a template name is required; defined templates are "orders.html", "shelf"`},
+		{"none defined", template.New(""), "x", `template "x" is not defined; no templates are defined; parse them before view.New`},
 		{"twelve", twelve, "x", `template "x" is not defined; defined templates are ` + firstTen + ` and 2 more`},
 		{"eleven beside an empty root", eleven, "x", `template "x" is not defined; defined templates are ` + firstTen + ` and 1 more`},
 	} {
@@ -159,8 +159,55 @@ func TestInvalidStatusAndCloneFailuresSayWhatToDo(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := New(page)
-	const want = "invalid_state: templates cannot be cloned; they may already have been executed, so call New before executing them"
+	const want = "invalid_state: templates cannot be cloned; make them with template.ParseFS, and call New before executing them"
 	if err == nil || err.Error() != want {
 		t.Errorf("got  %v\nwant %s", err, want)
+	}
+}
+
+func TestUnusableValuesSayHowToGetThem(t *testing.T) {
+	page, err := New(template.Must(template.New("page").Parse("page")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newError := func(templates *template.Template) error {
+		_, err := New(templates)
+		return err
+	}
+	var missing *Renderer
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil templates", newError(nil), "nil templates; parse them with template.ParseFS and check its error"},
+		{"zero-value template", newError(new(template.Template)), "templates cannot be cloned; make them with template.ParseFS, and call New before executing them"},
+		{"nil renderer", missing.Render(httptest.NewRecorder(), 200, "page", nil), "nil renderer; create one with view.New and check its error"},
+		{"zero-value renderer", (&Renderer{}).Render(httptest.NewRecorder(), 200, "page", nil), "zero-value renderer; create one with view.New"},
+		{"nil writer", page.Render(nil, 200, "page", nil), "nil response writer; pass the Response of the handler's Ctx"},
+	} {
+		if want := "invalid_state: " + tc.want; tc.err == nil || tc.err.Error() != want {
+			t.Errorf("%s\ngot  %v\nwant %s", tc.name, tc.err, want)
+		}
+	}
+}
+
+type goneWriter struct{ *httptest.ResponseRecorder }
+
+func (goneWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestWriteFailureSaysTheVisitorUsuallyLeft(t *testing.T) {
+	page, err := New(template.Must(template.New("page").Parse("page")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = page.Render(goneWriter{httptest.NewRecorder()}, 200, "page", nil)
+	const want = "rendered response write failed; usually the visitor left, and there's nothing to do; otherwise, unwrap this error for the reason"
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Message != want || !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("got  %v\nwant %s", err, want)
+	}
+	if got := (*Error)(nil).Error(); got != "nil *view.Error returned as an error; return a plain nil instead" {
+		t.Errorf("nil error: %s", got)
 	}
 }

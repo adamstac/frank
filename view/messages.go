@@ -49,12 +49,11 @@ func definitionsOf(templates *template.Template) *definitions {
 var plainName = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,100}$`)
 
 func unknownTemplateMessage(name string, defined []string) string {
-	if name == "" {
-		return "a template name is required"
-	}
 	unknown := "the template name is not defined; "
 	var similar []string
-	if plainName.MatchString(name) {
+	if name == "" {
+		unknown = "a template name is required; "
+	} else if plainName.MatchString(name) {
 		unknown = fmt.Sprintf("template %q is not defined; ", name)
 		similar = similarNames(name, defined)
 	}
@@ -62,7 +61,7 @@ func unknownTemplateMessage(name string, defined []string) string {
 		return unknown + "did you mean " + strings.Join(similar, " or ") + "?"
 	}
 	if len(defined) == 0 {
-		return unknown + "no templates are defined"
+		return unknown + "no templates are defined; parse them before view.New"
 	}
 	listed := make([]string, 0, maxListedTemplates)
 	for _, known := range defined[:min(len(defined), maxListedTemplates)] {

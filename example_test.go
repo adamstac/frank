@@ -17,6 +17,7 @@ import (
 
 	"frankgo.dev/frank"
 	"frankgo.dev/frank/inspection"
+	"frankgo.dev/frank/view"
 	"frankgo.dev/frank/vite"
 )
 
@@ -199,7 +200,12 @@ func ExampleWithErrorHandler() {
 	}))
 	page := template.Must(template.New("error").Parse("<h1>{{.}}</h1>\n"))
 	app, err := frank.New(frank.WithErrorHandler(func(c *frank.Ctx, err error) {
-		logger.ErrorContext(c.Request.Context(), "request failed", "error", err)
+		failed := logger.With("error", err)
+		var viewErr *view.Error
+		if errors.As(err, &viewErr) && viewErr != nil {
+			failed = failed.With("reason", viewErr.Unwrap())
+		}
+		failed.ErrorContext(c.Request.Context(), "request failed")
 		status, message := http.StatusInternalServerError, "Something went wrong"
 		var failure *frank.Failure
 		if errors.As(err, &failure) && failure.Status >= 400 && failure.Status <= 599 {
@@ -215,17 +221,25 @@ func ExampleWithErrorHandler() {
 		fmt.Println(err)
 		return
 	}
+	pages, err := view.New(template.Must(template.New("song").Parse("<h1>{{.Title}}</h1>")))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
 	if err := errors.Join(
 		app.Get("/songs", func(*frank.Ctx) error { return errors.New("open songs.db: disk full") }),
 		app.Get("/songs/{id}", func(*frank.Ctx) error {
 			return &frank.Failure{Status: http.StatusNotFound, Code: "no_song", Public: "No such song"}
+		}),
+		app.Get("/songs/new", func(c *frank.Ctx) error {
+			return pages.Render(c.Response, http.StatusOK, "song", "Blue Moon")
 		}),
 		app.Build(),
 	); err != nil {
 		fmt.Println(err)
 		return
 	}
-	for _, path := range []string{"/songs", "/songs/7"} {
+	for _, path := range []string{"/songs", "/songs/7", "/songs/new"} {
 		recorder := httptest.NewRecorder()
 		app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
 		fmt.Print(recorder.Code, " ", recorder.Body)
@@ -236,6 +250,8 @@ func ExampleWithErrorHandler() {
 	// 500 <h1>Something went wrong</h1>
 	// level=ERROR msg="request failed" error="No such song"
 	// 404 <h1>No such song</h1>
+	// level=ERROR msg="request failed" error="execute_failed: template \"song\" failed at song:1:6 in \"song\"; unwrap this error for the reason" reason="execute template: template: song:1:6: executing \"song\" at <.Title>: can't evaluate field Title in type string"
+	// 500 <h1>Something went wrong</h1>
 }
 
 func ExampleApp_Build() {
@@ -259,6 +275,6 @@ func ExampleApp_Build() {
 
 	// Output:
 	// frank build failed with 2 diagnostics:
-	// example_test.go:LINE: duplicate_name: route name "song" is already used at example_test.go:LINE
-	// example_test.go:LINE: route_conflict: route "GET /songs/new/{step}" conflicts with route "GET /songs/{id}/edit" at example_test.go:LINE; both match some paths and neither is more specific
+	// example_test.go:LINE: duplicate_name: change or remove route name "song", because it is already used at example_test.go:LINE
+	// example_test.go:LINE: route_conflict: route "GET /songs/new/{step}" conflicts with route "GET /songs/{id}/edit" at example_test.go:LINE; both match some paths and neither is more specific; change one of the patterns so that no path matches both
 }

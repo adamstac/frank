@@ -9,38 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"frankgo.dev/frank/internal/buildidentity"
 )
-
-func TestIdentityFailureCombinedDecision(t *testing.T) {
-	valid := buildidentity.Identity{Path: "frankgo.dev/frank", Version: "v1"}
-	for _, test := range []struct {
-		name      string
-		cli       buildidentity.Identity
-		cliErr    error
-		target    buildidentity.Identity
-		targetErr error
-		code      Code
-	}{
-		{"CLI unavailable", buildidentity.Identity{}, buildidentity.ErrUnavailable, valid, nil, codeVersionUnavailable},
-		{"target unavailable", valid, nil, buildidentity.Identity{}, buildidentity.ErrUnavailable, codeVersionUnavailable},
-		{"both unavailable", buildidentity.Identity{}, buildidentity.ErrUnavailable, buildidentity.Identity{}, buildidentity.ErrUnavailable, codeVersionUnavailable},
-		{"equal", valid, nil, valid, nil, ""},
-		{"unequal", valid, nil, buildidentity.Identity{Path: "frankgo.dev/frank", Version: "v2"}, nil, codeVersionMismatch},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			err := identityFailure(test.cli, test.cliErr, test.target, test.targetErr)
-			if test.code == "" {
-				if err != nil {
-					t.Fatalf("error=%v", err)
-				}
-			} else if err == nil || err.Code != test.code {
-				t.Fatalf("error=%#v want code=%q", err, test.code)
-			}
-		})
-	}
-}
 
 func TestOwnedEnvironmentAndRandomFailure(t *testing.T) {
 	env := ownedEnv([]string{"A=1", "FRANK_DEV_ADDR=bad", "FRANK_DEV_LISTENER_FD=9", "FRANK_DEV_READY_TOKEN=secret", "FRANK_DEV_VITE_URL=bad"}, map[string]string{"FRANK_DEV_ADDR": "addr", "FRANK_DEV_LISTENER_FD": "3", "FRANK_DEV_READY_TOKEN": "token", "FRANK_DEV_VITE_URL": "vite"})
@@ -55,6 +24,16 @@ func TestOwnedEnvironmentAndRandomFailure(t *testing.T) {
 	}
 	if _, err := randomText(errorReader{}, 32); err == nil {
 		t.Fatal("random failure accepted")
+	}
+}
+
+func TestNilErrorHasTextAndNoCause(t *testing.T) {
+	var missing *Error
+	if got, want := missing.Error(), "nil *devcoord.Error returned as an error; return a plain nil instead"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
+	}
+	if err := errors.Unwrap(missing); err != nil {
+		t.Errorf("Unwrap() = %v", err)
 	}
 }
 

@@ -5,14 +5,20 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 const marker = "FRANK_DEV_LISTENER_FD"
+
+const adoptAdvice = "only the program that frank dev starts can adopt the listener, so unset " + marker + " in others"
+
+var called atomic.Bool
 
 // Adopt validates and adopts Frank's development listener. The boolean is
 // false only when listener custody was not selected by the parent environment.
@@ -22,15 +28,28 @@ func Adopt() (net.Listener, bool, error) {
 	if !selected {
 		return nil, false, nil
 	}
+	if called.Swap(true) {
+		return nil, true, errors.New("adopt Frank development listener: Adopt was already called in this process; call it once, and pass its listener to the code that needs it")
+	}
 	addr, addrOK := os.LookupEnv("FRANK_DEV_ADDR")
 	vite, viteOK := os.LookupEnv("FRANK_DEV_VITE_URL")
 	token, tokenOK := os.LookupEnv("FRANK_DEV_READY_TOKEN")
 	if fdText != "3" || !addrOK || !viteOK || !tokenOK || !validAddress(addr) || !validVite(vite) || !validToken(token) {
-		return nil, true, fmt.Errorf("validate Frank development listener environment: invalid custody contract")
+		err := fmt.Errorf("validate Frank development listener environment: the FRANK_DEV variables aren't set as frank dev sets them; %s", adoptAdvice)
+		if closeErr := closeSocket(3); closeErr != nil {
+			err = fmt.Errorf("%w: close Frank development listener FD 3: %w", err, closeErr)
+		}
+		return nil, true, err
+	}
+	if err := requireSocket(3); err != nil {
+		return nil, true, fmt.Errorf("adopt Frank development listener FD 3; %s: %w", adoptAdvice, err)
 	}
 	raw := os.NewFile(3, "frank-dev-listener")
 	if raw == nil {
-		return nil, true, fmt.Errorf("adopt Frank development listener FD 3: descriptor is unavailable")
+		return nil, true, fmt.Errorf("adopt Frank development listener FD 3; %s: descriptor is unavailable", adoptAdvice)
+	}
+	if err := inspectKind(3); err != nil {
+		return nil, true, rejectListener(raw, "validate Frank development listener FD 3", err)
 	}
 	listener, copyErr := net.FileListener(raw)
 	closeErr := raw.Close()
@@ -39,7 +58,7 @@ func Adopt() (net.Listener, bool, error) {
 		if listener != nil {
 			listenerCloseErr = listener.Close()
 		}
-		return nil, true, fmt.Errorf("copy Frank development listener FD 3: %w", errors.Join(copyErr, closeErr, listenerCloseErr))
+		return nil, true, fmt.Errorf("copy Frank development listener FD 3; %s: %w", adoptAdvice, errors.Join(copyErr, closeErr, listenerCloseErr))
 	}
 	if closeErr != nil {
 		return nil, true, rejectListener(listener, "close raw Frank development listener FD 3", closeErr)
@@ -48,7 +67,7 @@ func Adopt() (net.Listener, bool, error) {
 	if !ok {
 		return nil, true, rejectListener(listener, "validate Frank development listener FD 3", errors.New("listener is not TCP"))
 	}
-	if err := inspectSocket(tcp); err != nil {
+	if err := inspectListening(tcp); err != nil {
 		return nil, true, rejectListener(tcp, "validate Frank development listener FD 3", err)
 	}
 	if tcp.Addr().String() != addr {
@@ -57,8 +76,8 @@ func Adopt() (net.Listener, bool, error) {
 	return tcp, true, nil
 }
 
-func rejectListener(listener net.Listener, operation string, cause error) error {
-	return fmt.Errorf("%s: %w", operation, errors.Join(cause, listener.Close()))
+func rejectListener(listener io.Closer, operation string, cause error) error {
+	return fmt.Errorf("%s; %s: %w", operation, adoptAdvice, errors.Join(cause, listener.Close()))
 }
 
 func validAddress(value string) bool {

@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package devlistener_test
 
 import (
@@ -172,7 +174,7 @@ func TestAdoptAcceptsOnlyTheExactMarker(t *testing.T) {
 	results := map[string]<-chan error{}
 	for _, marker := range []string{" 3", "3 ", "+3", "4"} {
 		env := replaceEnv(custodyEnv(listener.Addr().String()), "FRANK_DEV_LISTENER_FD", marker)
-		results[marker] = startAdoptProcess("prevalidation", append(env, withoutExitSleep), file)
+		results[marker] = startAdoptProcess("failure", append(env, withoutExitSleep), file)
 	}
 	for marker, result := range results {
 		if err := <-result; err != nil {

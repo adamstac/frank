@@ -97,7 +97,7 @@ func TestRunSaysOnceThatTheBuildIsStillRunning(t *testing.T) {
 	if err := os.WriteFile(finish, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	assertOutcome(t, waitRunResult(t, done, "slow build"), codeBuildFailed, "server build failed")
+	assertOutcome(t, waitRunResult(t, done, "slow build"), codeBuildFailed, "server build failed; fix the errors that go printed, then start frank dev again")
 	if output := waitContent(t, o.Stderr.Name(), want); output != want {
 		t.Fatalf("stderr=%q", output)
 	}
@@ -243,9 +243,9 @@ func TestRunCancelledWhileReadingIdentity(t *testing.T) {
 	fakeTools(t, map[string]string{"go": goBuilding(sleepingServer, "700")})
 	o, temp := endingOptions(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	o.verifyBuiltIdentity = func(ctx context.Context, path string) *Error {
+	o.VerifyIdentity = func(ctx context.Context, path string) *Error {
 		cancel()
-		return verifyIdentity(ctx, path)
+		return failure("version_unavailable", "", nil)
 	}
 	assertOutcome(t, Run(ctx, o), codeStartFailed, "development startup was cancelled")
 	assertTempRemoved(t, *temp)
@@ -325,7 +325,7 @@ func TestRunJudgesARefusedKillAfterReaping(t *testing.T) {
 }
 
 func TestRunNeverLetsNPMFetchVite(t *testing.T) {
-	const missing = "vite exited before it was ready, and Vite isn't in node_modules; install the project's packages first, for example with npm ci or npm install, in the folder whose package.json lists Vite"
+	const missing = "Vite isn't in node_modules; install the project's packages, for example with npm ci or npm install, in the folder whose package.json lists Vite; if they are installed, check dev.vite.directory in frank.toml; if your app doesn't use Vite, remove [dev.vite]"
 
 	for _, test := range []struct {
 		name    string
@@ -335,9 +335,9 @@ func TestRunNeverLetsNPMFetchVite(t *testing.T) {
 		{"no package.json", nil, missing},
 		{"lockfile beside package.json", []string{"project/web\n/package.json", "project/web\n/package-lock.json"}, missing},
 		{"package.json and lockfile in the root", []string{"project/package.json", "project/package-lock.json", "project/web\n/package.json"}, missing},
-		{"installed", []string{"project/web\n/node_modules/.bin/vite"}, "vite exited"},
-		{"hoisted", []string{"project/node_modules/.bin/vite"}, "vite exited"},
-		{"hoisted above the root", []string{"node_modules/.bin/vite"}, "vite exited"},
+		{"installed", []string{"project/web\n/node_modules/.bin/vite"}, "vite exited (exit status 3); fix what its output reports, if anything, then start frank dev again"},
+		{"hoisted", []string{"project/node_modules/.bin/vite"}, "vite exited (exit status 3); fix what its output reports, if anything, then start frank dev again"},
+		{"hoisted above the root", []string{"node_modules/.bin/vite"}, "vite exited (exit status 3); fix what its output reports, if anything, then start frank dev again"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			record := filepath.Join(t.TempDir(), "arguments")
@@ -384,9 +384,9 @@ func TestRunNamesTheAddressItCannotUse(t *testing.T) {
 		t.Run(service, func(t *testing.T) {
 			o, _ := endingOptions(t)
 			withVite(t, &o, o.Root)
-			port := o.Config.ServerPort
+			port, setting := o.Config.ServerPort, "dev.server_origin"
 			if service == "vite" {
-				port = o.Config.Vite.Port
+				port, setting = o.Config.Vite.Port, "dev.vite.origin"
 			}
 			address := "127.0.0.1:" + strconv.Itoa(port)
 			occupied, err := net.Listen("tcp4", address)
@@ -398,29 +398,29 @@ func TestRunNamesTheAddressItCannotUse(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			assertOutcome(t, Run(context.Background(), o), codeAddressInUse, address+" is already in use")
+			assertOutcome(t, Run(context.Background(), o), codeAddressInUse, address+" is already in use; stop the program that uses it, or give "+setting+" another port in frank.toml")
 		})
 	}
 	denied := &net.OpError{Op: "listen", Err: os.NewSyscallError("bind", syscall.EACCES)}
-	assertOutcome(t, listenFailure("127.0.0.1:80", denied), codeAddressInUse, "cannot listen on 127.0.0.1:80: permission denied")
+	assertOutcome(t, listenFailure("dev.server_origin", "127.0.0.1:80", denied), codeAddressInUse, "cannot listen on 127.0.0.1:80: permission denied; a port below 1024 needs special rights, so use a higher one in frank.toml; a sandbox can block every port, so run frank dev outside it")
 }
 
 func TestRunNamesTheProgramItCannotStart(t *testing.T) {
 	t.Run("go", func(t *testing.T) {
 		fakeTools(t, nil)
 		o, _ := endingOptions(t)
-		assertOutcome(t, Run(context.Background(), o), codeBuildFailed, "server build could not start: go was not found on PATH")
+		assertOutcome(t, Run(context.Background(), o), codeBuildFailed, "server build could not start: go was not found on PATH; install it, or add its folder to PATH")
 	})
 	t.Run("npm", func(t *testing.T) {
 		fakeTools(t, map[string]string{"go": goBuilding(sleepingServer, "700")})
 		o, _ := endingOptions(t)
 		withVite(t, &o, o.Root)
-		assertOutcome(t, Run(context.Background(), o), codeStartFailed, "Vite could not start: npm was not found on PATH")
+		assertOutcome(t, Run(context.Background(), o), codeStartFailed, "Vite could not start: npm was not found on PATH; install npm, which usually comes with Node.js, or add its folder to PATH")
 	})
 	t.Run("server", func(t *testing.T) {
 		fakeTools(t, map[string]string{"go": goBuilding("not a program\n", "700")})
 		o, _ := endingOptions(t)
-		assertOutcome(t, Run(context.Background(), o), codeStartFailed, "server could not start: exec format error")
+		assertOutcome(t, Run(context.Background(), o), codeStartFailed, `server could not start: exec format error; go built it for another system, so run "unset GOOS GOARCH", or "go env -u GOOS GOARCH" if you set them with go env -w`)
 	})
 }
 
@@ -444,7 +444,7 @@ func main(){ token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank
 		t.Fatal(err)
 	}
 	err := waitRunResult(t, done, "Vite exit after ready")
-	assertOutcome(t, err, "vite_exited", "vite exited")
+	assertOutcome(t, err, "vite_exited", "vite exited (exit status 29); fix what its output reports, if anything, then start frank dev again")
 	if err.Exit != 29 {
 		t.Errorf("exit=%d", err.Exit)
 	}

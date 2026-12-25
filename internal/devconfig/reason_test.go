@@ -26,6 +26,7 @@ func TestLoadNamesTheCause(t *testing.T) {
 		{"root package", strings.Replace(dev, "./cmd/server", ".", 1), `dev.server_package must be a directory inside the project, written like "./cmd/server"`},
 		{"missing package", strings.Replace(dev, "./cmd/server", "./cmd/\\u0007web", 1), `dev.server_package "./cmd/\\aweb" cannot be used: no such file or directory`},
 		{"localhost", strings.Replace(dev, "127.0.0.1", "localhost", 1), `dev.server_origin must be http://127.0.0.1 with a port, such as "http://127.0.0.1:8080"`},
+		{"Vite on localhost", dev + "[dev.vite]\ndirectory = \"web\"\norigin = \"http://localhost:5173\"\n", `dev.vite.origin must be http://127.0.0.1 with a port, such as "http://127.0.0.1:5173"`},
 		{"lone fragment mark", strings.Replace(dev, "8080", "8080/#", 1), `dev.server_origin must be http://127.0.0.1 with a port, such as "http://127.0.0.1:8080"`},
 		{"unknown and invalid", strings.Replace(dev, "http:", "https:", 1) + "reload = true\n", `line 4: unknown setting dev.reload; dev.server_origin must be http://127.0.0.1 with a port, such as "http://127.0.0.1:8080"`},
 		{"every value", "[dev]\nserver_package = \".\"\n[dev.vite]\ndirectory = \"..\"\norigin = \"http://127.0.0.1:0\"\n", `dev.server_package must be a directory inside the project, written like "./cmd/server"; dev.server_origin is missing or empty; dev.vite.directory must be a directory inside the project, written like "web"; dev.vite.origin must have a port from 1 to 65535, without leading zeros`},

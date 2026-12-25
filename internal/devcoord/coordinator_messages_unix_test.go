@@ -37,7 +37,7 @@ func TestRunExplainsAPrivateDirectoryItCannotMake(t *testing.T) {
 
 			o, _ := endingOptions(t)
 			o.Root, o.Random, o.temporaryFolders = root, nil, test.folders
-			assertOutcome(t, Run(context.Background(), o), codeBuildFailed, "cannot create private build directory: "+test.reason)
+			assertOutcome(t, Run(context.Background(), o), codeBuildFailed, "cannot create private build directory: "+test.reason+"; set TMPDIR to a folder outside the project that you can write to")
 			assertAddressesReusable(t, o.Config.ServerPort)
 		})
 	}
@@ -62,7 +62,7 @@ func TestRunNamesAPrivateDirectoryItCannotRemove(t *testing.T) {
 		o.afterChildrenStarted = cancel
 		err := Run(ctx, o)
 		assertOutcome(t, err, codeStartFailed, "development startup was cancelled")
-		if want := "cannot remove private build directory " + strconv.Quote(*temp) + ": permission denied"; err.CleanupMessage != want {
+		if want := "cannot remove private build directory " + strconv.Quote(*temp) + ": permission denied; remove it yourself"; err.CleanupMessage != want {
 			t.Errorf("cleanup=%q\n want=%q", err.CleanupMessage, want)
 		}
 	})
@@ -74,7 +74,7 @@ func TestRunNamesAPrivateDirectoryItCannotRemove(t *testing.T) {
 		o.cleanupHardBound = 1
 		err := Run(ctx, o)
 		assertOutcome(t, err, codeStartFailed, "development startup was cancelled")
-		if want := "development process cleanup failed; private build directory " + strconv.Quote(*temp) + " was kept, because a process that uses it may still run"; err.CleanupMessage != want {
+		if want := cleanupFailed + "; private build directory " + strconv.Quote(*temp) + " was kept, because a process that uses it may still run; remove it once that has ended"; err.CleanupMessage != want {
 			t.Errorf("cleanup=%q\n want=%q", err.CleanupMessage, want)
 		}
 	})
@@ -88,9 +88,9 @@ func TestRunNamesAPrivateDirectoryItCannotRemove(t *testing.T) {
 func TestRunDescribesAServerThatExits(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct{ name, message string }{
-		{"before it was ready", "the server exited before it was ready; if it reports that the address is already in use, it must take its listener from devlistener.Adopt instead of opening the port itself"},
-		{"after it was ready, before Vite", "server exited"},
-		{"after both were ready", "server exited"},
+		{"before it was ready", "the server exited before it was ready (exit status 7); fix what its output reports, then start frank dev again; if it reports nothing, or an address already in use, it must serve on the listener from devlistener.Adopt, as in https://frankgo.dev/docs/development"},
+		{"after it was ready, before Vite", "server exited (exit status 7); fix what its output reports, if anything, then start frank dev again"},
+		{"after both were ready", "server exited (exit status 7); fix what its output reports, if anything, then start frank dev again"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

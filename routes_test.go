@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"frankgo.dev/frank"
 )
@@ -234,6 +237,219 @@ func TestCallsInTheWrongState(t *testing.T) {
 	}
 }
 
+func building(t *testing.T, app *frank.App, inGoroutine bool, call func()) error {
+	t.Helper()
+	during := frank.RouteMiddleware(func(next http.Handler) http.Handler {
+		if inGoroutine {
+			var group sync.WaitGroup
+			group.Go(call)
+			group.Wait()
+		} else {
+			call()
+		}
+		return next
+	})
+	if err := errors.Join(app.Get("/one", ok, during, frank.Name("one")), app.Get("/two", ok, during)); err != nil {
+		t.Fatal(err)
+	}
+	return inTime(t, app.Build)
+}
+
+func inTime(t *testing.T, run func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting after 5 seconds")
+		return nil
+	}
+}
+
+func where(inGoroutine bool) string {
+	if inGoroutine {
+		return "in a goroutine"
+	}
+	return "direct"
+}
+
+func TestDeclarationsWhileBuildRuns(t *testing.T) {
+	type call struct {
+		name, declared string
+		declare        func(*frank.App, *frank.Group) (int, error)
+	}
+	calls := []call{
+		{"App.Use", "app middleware", func(a *frank.App, _ *frank.Group) (int, error) { return line(), a.Use(pass) }},
+		{"App.Group", `group "/new"`, func(a *frank.App, _ *frank.Group) (int, error) {
+			group, err := a.Group("/new")
+			if group != nil {
+				err = errors.New("got a group")
+			}
+			return line() - 4, err
+		}},
+		{"Group.Use", `middleware for group "/g"`, func(_ *frank.App, g *frank.Group) (int, error) { return line(), g.Use(pass) }},
+		{"WithLogger", "options", func(a *frank.App, _ *frank.Group) (int, error) { return line(), frank.WithLogger(slog.Default())(a) }},
+		{"WithErrorHandler", "options", func(a *frank.App, _ *frank.Group) (int, error) {
+			return line(), frank.WithErrorHandler(func(*frank.Ctx, error) {})(a)
+		}},
+	}
+	for _, route := range routeCalls {
+		calls = append(calls, call{route.name, "route " + strconv.Quote(route.route), func(a *frank.App, g *frank.Group) (int, error) {
+			return route.declare(a, g, ok)
+		}})
+	}
+	for _, tc := range calls {
+		for _, inGoroutine := range []bool{false, true} {
+			t.Run(tc.name+" "+where(inGoroutine), func(t *testing.T) {
+				t.Parallel()
+				app := newApp(t)
+				group := newGroup(t, app, "/g")
+				var want []frank.Diagnostic
+				err := building(t, app, inGoroutine, func() {
+					n, err := tc.declare(app, group)
+					var refused *frank.DiagnosticError
+					if !errors.As(err, &refused) {
+						t.Errorf("got %v, want a DiagnosticError", err)
+						return
+					}
+					got := refused.Diagnostic
+					message := "cannot add " + tc.declared + " while Build is running; do that before calling Build, not inside middleware"
+					if got.Code != "invalid_state" || got.Message != message {
+						t.Errorf("got  %v\nwant %s", err, message)
+					}
+					if filepath.Base(got.Source.File) != "routes_test.go" || got.Source.Line != n {
+						t.Errorf("source = %v, want line %d", got.Source, n)
+					}
+					want = []frank.Diagnostic{got}
+					if during := app.Diagnostics(); !slices.Equal(during, want) {
+						t.Errorf("Diagnostics during Build = %v, want %v", during, want)
+					}
+				})
+				check := func(err error) {
+					t.Helper()
+					var failed *frank.BuildError
+					if !errors.As(err, &failed) || !slices.Equal(failed.Diagnostics, want) || !slices.Equal(app.Diagnostics(), want) {
+						t.Errorf("Build = %v, Diagnostics = %v, want %v", err, app.Diagnostics(), want)
+					}
+				}
+				check(err)
+				check(app.Build())
+
+				if err := app.Get("/three", ok); err != nil {
+					t.Fatal(err)
+				}
+				check(app.Build())
+			})
+		}
+	}
+}
+
+func TestReadsWhileBuildRuns(t *testing.T) {
+	const running = "graph_unbuilt: Build is already running; call it once, not inside middleware, and check the error of that call"
+	for name, read := range map[string]func(*testing.T, *frank.App){
+		"Build": func(t *testing.T, app *frank.App) {
+			if err := app.Build(); err == nil || err.Error() != running {
+				t.Errorf("got  %v\nwant %s", err, running)
+			}
+		},
+		"Diagnostics": func(t *testing.T, app *frank.App) {
+			if got := app.Diagnostics(); len(got) != 0 {
+				t.Errorf("Diagnostics = %v", got)
+			}
+		},
+		"Routes": func(t *testing.T, app *frank.App) {
+			if _, err := app.Routes(); !hasCode(err, "graph_unbuilt") {
+				t.Errorf("Routes: %v", err)
+			}
+		},
+		"Path": func(t *testing.T, app *frank.App) {
+			if _, err := app.Path("one", nil); !hasCode(err, "graph_unbuilt") {
+				t.Errorf("Path: %v", err)
+			}
+		},
+		"ServeHTTP": func(t *testing.T, app *frank.App) {
+			if got := do(app, http.MethodGet, "/one").Code; got != http.StatusInternalServerError {
+				t.Errorf("status = %d", got)
+			}
+		},
+	} {
+		for _, inGoroutine := range []bool{false, true} {
+			t.Run(name+" "+where(inGoroutine), func(t *testing.T) {
+				t.Parallel()
+				app := newApp(t)
+				if err := building(t, app, inGoroutine, func() { read(t, app) }); err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{"/one", "/two"} {
+					if got := do(app, http.MethodGet, path).Body.String(); got != "ok" {
+						t.Errorf("%s = %q", path, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDiagnosticsWhileBuildRunsHoldWhatIsRecorded(t *testing.T) {
+	app := newApp(t)
+	if err := app.Get("bad", ok); err == nil {
+		t.Fatal("bad pattern accepted")
+	}
+	var during []frank.Diagnostic
+	err := building(t, app, false, func() {
+		for _, path := range []string{"/x", "/y"} {
+			if err := app.Get(path, ok); err == nil {
+				t.Errorf("%s accepted", path)
+			}
+		}
+		if err := app.Get("/x", ok); err == nil {
+			t.Error("/x accepted on another line")
+		}
+		during = app.Diagnostics()
+	})
+	codes := []string{"invalid_pattern", "invalid_state", "invalid_state", "invalid_state"}
+	if got := buildCodes(err); !slices.Equal(got, codes) {
+		t.Errorf("Build reported %v, want %v", got, codes)
+	}
+	if after := app.Diagnostics(); !slices.Equal(during, after) {
+		t.Errorf("during Build %v, after it %v", during, after)
+	}
+}
+
+func TestBuildThatNeverFinishedCanRunAgain(t *testing.T) {
+	for name, stop := range map[string]func(){"panic": func() { panic("broken") }, "Goexit": runtime.Goexit} {
+		t.Run(name, func(t *testing.T) {
+			app := newApp(t)
+			broken := true
+			if err := errors.Join(app.Get("/one", ok), app.Use(func(next http.Handler) http.Handler {
+				if broken {
+					stop()
+				}
+				return next
+			})); err != nil {
+				t.Fatal(err)
+			}
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				defer func() { _ = recover() }()
+				_ = app.Build()
+				t.Error("Build returned")
+			}()
+			<-stopped
+			broken = false
+			if err := inTime(t, func() error { return errors.Join(app.Get("/two", ok), app.Build()) }); err != nil {
+				t.Fatal(err)
+			}
+			if got := do(app, http.MethodGet, "/two").Body.String(); got != "ok" {
+				t.Errorf("/two = %q", got)
+			}
+		})
+	}
+}
+
 func TestServingInEveryState(t *testing.T) {
 	unbuilt, failed, empty := newApp(t), newApp(t), newApp(t)
 	for _, app := range []*frank.App{unbuilt, failed} {
@@ -290,6 +506,9 @@ func TestPatternAndPrefixRules(t *testing.T) {
 		{"/x y", false, false}, {"/x\ty", false, false}, {"/x\r", false, false}, {"/x\n", false, false},
 		{"/x?q", false, false}, {"/x#f", false, false}, {"//x", false, false}, {"/x/../y", false, false},
 		{"/{", false, false}, {"/{}", false, false}, {"/{x}y", false, false}, {"/{x}/{x}", false, false}, {"/{x...}/y", false, false},
+		{"/%", false, false}, {"/100%", false, false}, {"/%2", false, false}, {"/%/x", false, false}, {"/%2/0", false, false},
+		{"/%zz", false, false}, {"/%0g", false, false}, {"/%g0", false, false}, {"/%%20", false, false}, {"/x%{a}", false, false},
+		{"/%2F", true, true}, {"/%2f", true, true}, {"/%25", true, true}, {"/%00", true, true}, {"/%ff", true, true}, {"/%2520/x", true, true},
 	} {
 		wantPattern, wantPrefix := "invalid_pattern", "invalid_group_prefix"
 		if tc.pattern {

@@ -31,6 +31,9 @@
 // # Build
 //
 //   - Set build.manifest to true in the Vite config.
+//   - Set the build input there to your entry, such as src/main.ts. It's
+//     build.rollupOptions.input, and the default is index.html. [Assets.Entry]
+//     takes the same path.
 //   - Keep the hash in output file names, as Vite does by default. Browsers
 //     cache files in the manifest for a year, so a changed file needs a new
 //     name. Files that only a script names, such as Vite 7's web workers, are
@@ -43,10 +46,11 @@
 //     empties it before each build, so the committed file can't be inside it.
 //   - Keep the all: prefix. Without it Go skips names that start with _ or a
 //     dot, such as .vite.
-//   - Run vite build before go build.
+//   - Run npx vite build in the folder of the Vite config, before you build your Go program.
 //
-// Files in Vite's public folder aren't in the manifest, so don't expect them
-// to be served. Give each one its own route.
+// Files in Vite's public folder aren't in the manifest, so they aren't served,
+// except one in public/assets that a built script names. Give each of the others
+// its own route.
 //
 // In the paths of entries and of files that entries share, use only the letters
 // a to z and A to Z, digits and -, _, . or @. html/template and Vite can write a
@@ -137,7 +141,7 @@ type Error struct {
 
 func (e *Error) Error() string {
 	if e == nil {
-		return "nil *vite.Error returned as an error"
+		return "nil *vite.Error returned as an error; return a plain nil instead"
 	}
 	return string(e.Code) + ": " + e.Message
 }
@@ -216,12 +220,12 @@ func WithBase(base string) DevelopmentOption {
 func NewDevelopment(origin string, options ...DevelopmentOption) (*Assets, error) {
 	parsed, err := url.Parse(origin)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.Hostname() == "" || parsed.Opaque != "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
-		return nil, viteError(CodeInvalidOrigin, "development origin must be trusted http or https", nil)
+		return nil, viteError(CodeInvalidOrigin, "development origin must be Vite's address without a path, such as \"http://127.0.0.1:5173\"; pass a base path with WithBase", nil)
 	}
 	configuration := developmentOptions{}
 	for _, option := range options {
 		if option == nil {
-			return nil, viteError(CodeInvalidState, "development option must not be nil", nil)
+			return nil, viteError(CodeInvalidState, "development option must not be nil; pass vite.WithBase, or leave it out", nil)
 		}
 		if err := option(&configuration); err != nil {
 			return nil, err
@@ -239,11 +243,11 @@ func NewProduction(files embed.FS, outputDir string) (*Assets, error) {
 	manifestPath := path.Join(outputDir, ".vite/manifest.json")
 
 	if info, err := fs.Stat(files, outputDir); err != nil || !info.IsDir() {
-		return nil, viteError(CodeInvalidManifest, fmt.Sprintf("nothing is embedded at %q; run `vite build` before `go build`, and check that outputDir is the path of Vite's output folder in the embed.FS", outputDir), wrapCause("stat output directory", err))
+		return nil, viteError(CodeInvalidManifest, fmt.Sprintf("nothing is embedded at %q; check that outputDir is the path of Vite's output folder in the embed.FS, and "+buildSteps, outputDir), wrapCause("stat output directory", err))
 	}
 	data, err := files.ReadFile(manifestPath)
 	if err != nil {
-		return nil, viteError(CodeInvalidManifest, fmt.Sprintf("%q isn't embedded; set `build.manifest: true` in the Vite config, use the all: prefix in go:embed because Go skips names starting with a dot, and run `vite build` before `go build`", manifestPath), fmt.Errorf("read manifest: %w", err))
+		return nil, viteError(CodeInvalidManifest, fmt.Sprintf("%q isn't embedded; set `build.manifest: true` in the Vite config, use the all: prefix in go:embed because Go skips names starting with a dot, and "+buildSteps, manifestPath), fmt.Errorf("read manifest: %w", err))
 	}
 	manifest, err := decodeManifest(manifestPath, data)
 	if err != nil {
@@ -257,14 +261,14 @@ func NewProduction(files embed.FS, outputDir string) (*Assets, error) {
 		}
 		for _, reference := range append(append([]string(nil), chunk.Imports...), chunk.DynamicImports...) {
 			if _, ok := manifest[reference]; !ok {
-				return nil, viteError(CodeInvalidManifest, fmt.Sprintf("key %q in the Vite manifest refers to key %q, which isn't there; run `vite build` again, then `go build`", key, reference), nil)
+				return nil, viteError(CodeInvalidManifest, fmt.Sprintf("key %q in the Vite manifest refers to key %q, which isn't there; "+buildSteps, key, reference), nil)
 			}
 		}
 		outputs := append([]string{chunk.File}, chunk.CSS...)
 		outputs = append(outputs, chunk.Assets...)
 		for _, output := range outputs {
 			if !validOutput(output) {
-				return nil, viteError(CodeInvalidManifest, fmt.Sprintf("the Vite manifest lists %q, but every output must be under assets/; in the Vite config keep build.assetsDir as \"assets\", and start any entryFileNames, chunkFileNames and assetFileNames with \"assets/\"", output), nil)
+				return nil, viteError(CodeInvalidManifest, fmt.Sprintf("the Vite manifest lists %q, but every output must be under assets/; in the Vite config keep build.assetsDir as \"assets\", and start any entryFileNames, chunkFileNames and assetFileNames with \"assets/\"; "+buildSteps, output), nil)
 			}
 			if err := validateEmbeddedOutput(files, outputDir, output); err != nil {
 				return nil, err
@@ -385,9 +389,11 @@ func namedFiles(script []byte, names map[string][]string) []string {
 	return found
 }
 
-const rebuildAdvice = "run `vite build` again, then `go build`; if it still fails, this Vite writes a manifest format that this Frank doesn't know"
+const buildSteps = "run `npx vite build` in the folder of the Vite config, then build your Go program again"
 
-const embedAdvice = "run `vite build` again, then `go build`, and use the all: prefix in go:embed because Go skips names starting with _ or a dot"
+const rebuildAdvice = buildSteps + "; if it still fails, this Vite writes a manifest format that this Frank doesn't know"
+
+const embedAdvice = "use the all: prefix in go:embed because Go skips names starting with _ or a dot, and " + buildSteps
 
 func decodeManifest(manifestPath string, data []byte) (map[string]manifestChunk, error) {
 	invalid := func(problem string, cause error) error {
@@ -419,12 +425,19 @@ func decodeManifest(manifestPath string, data []byte) (map[string]manifestChunk,
 	return manifest, nil
 }
 
+func (a *Assets) unusable() error {
+	if a == nil || a.mode != modeDevelopment && a.mode != modeProduction {
+		return viteError(CodeInvalidState, "assets are nil or a zero value; create them with vite.NewProduction or vite.NewDevelopment and check its error", nil)
+	}
+	return nil
+}
+
 // Entry resolves one exact Vite logical source key. Production URLs are
 // root-relative paths under /assets/; development URLs are absolute URLs on the
 // Vite origin.
 func (a *Assets) Entry(source string) (Entry, error) {
-	if a == nil || (a.mode != modeDevelopment && a.mode != modeProduction) {
-		return Entry{}, viteError(CodeInvalidState, "assets are not initialized", nil)
+	if err := a.unusable(); err != nil {
+		return Entry{}, err
 	}
 	if !validPath(source) {
 		return Entry{}, viteError(CodeInvalidSource, fmt.Sprintf("source key %q is invalid; use the entry's path from the Vite root, such as \"src/main.ts\", with no leading / or ./", source), nil)
@@ -482,8 +495,11 @@ func (a *Assets) Entry(source string) (Entry, error) {
 // keep the file. The package docs say which cookies it can't see.
 func (a *Assets) Handler() frank.Handler {
 	return func(ctx *frank.Ctx) error {
-		if a == nil || (a.mode != modeDevelopment && a.mode != modeProduction) || ctx == nil || ctx.Response == nil || ctx.Request == nil {
-			return viteError(CodeInvalidState, "assets and HTTP context are required", nil)
+		if err := a.unusable(); err != nil {
+			return err
+		}
+		if ctx == nil || ctx.Response == nil || ctx.Request == nil {
+			return viteError(CodeInvalidState, "the context must have a response and a request; register this handler with app.Get(vite.AssetPattern, assets.Handler())", nil)
 		}
 		if a.mode == modeDevelopment {
 			writeNotFound(ctx.Response)
@@ -501,17 +517,17 @@ func (a *Assets) Handler() frank.Handler {
 		}
 		file, err := a.files.Open(path.Join(a.outputDir, output))
 		if err != nil {
-			return viteError(CodeMissingOutput, "embedded output became unavailable", fmt.Errorf("open embedded output: %w", err))
+			return viteError(CodeMissingOutput, "an embedded file can't be opened; "+embedAdvice, fmt.Errorf("open embedded output: %w", err))
 		}
 
 		defer func() { _ = file.Close() }()
 		content, ok := file.(io.ReadSeeker)
 		if !ok {
-			return viteError(CodeMissingOutput, "embedded output can't be read from an offset", nil)
+			return viteError(CodeMissingOutput, "an embedded file can't be read from an offset; "+embedAdvice, nil)
 		}
 		info, err := file.Stat()
 		if err != nil {
-			return viteError(CodeMissingOutput, "embedded output became unavailable", fmt.Errorf("stat embedded output: %w", err))
+			return viteError(CodeMissingOutput, "an embedded file can't be opened; "+embedAdvice, fmt.Errorf("stat embedded output: %w", err))
 		}
 		contentType := mime.TypeByExtension(path.Ext(output))
 		if contentType == "" {
@@ -537,7 +553,7 @@ func (a *Assets) Handler() frank.Handler {
 			serveRanges(body, ctx.Request, output, info.Size(), content)
 		}
 		if body.err != nil {
-			return viteError(CodeWriteFailed, "asset response write failed", fmt.Errorf("write asset response: %w", body.err))
+			return viteError(CodeWriteFailed, "asset response write failed; usually the visitor left, and there's nothing to do; otherwise, unwrap this error for the reason", fmt.Errorf("write asset response: %w", body.err))
 		}
 		return nil
 	}
@@ -666,11 +682,11 @@ func unknownEntryMessage(source string, manifest map[string]manifestChunk) strin
 			entries = append(entries, strconv.Quote(key))
 		}
 	}
-	message := fmt.Sprintf("%q isn't an entry in the Vite manifest; ", source)
-	if len(entries) == 0 {
-		return message + "it has no entries, so add this one to the Vite config's build input and run `vite build` again"
+	known := "which has no entries"
+	if len(entries) > 0 {
+		known = "whose entries include " + strings.Join(entries[:min(len(entries), maxNamedEntries)], ", ")
 	}
-	return message + "its entries include " + strings.Join(entries[:min(len(entries), maxNamedEntries)], ", ")
+	return fmt.Sprintf("%q isn't an entry in the Vite manifest, %s; to add it, put it in the build input in the Vite config, and "+buildSteps, source, known)
 }
 
 func validateEmbeddedOutput(files embed.FS, outputDir, output string) error {
@@ -694,19 +710,20 @@ func validOutput(value string) bool {
 }
 
 func normalizeBase(base string) (string, error) {
+	invalid := viteError(CodeInvalidState, "development base must be Vite's base as a clean path that begins and ends with a slash, such as \"/app/\"", nil)
 	if !utf8.ValidString(base) || !strings.HasPrefix(base, "/") || !strings.HasSuffix(base, "/") || strings.ContainsAny(base, "\\\x00?#") {
-		return "", viteError(CodeInvalidState, "development base must be a clean absolute URL path ending in slash", nil)
+		return "", invalid
 	}
 	if base == "/" {
 		return "", nil
 	}
 	trimmed := strings.TrimSuffix(strings.TrimPrefix(base, "/"), "/")
 	if trimmed == "" || path.Clean(trimmed) != trimmed {
-		return "", viteError(CodeInvalidState, "development base contains an invalid segment", nil)
+		return "", invalid
 	}
 	for _, segment := range strings.Split(trimmed, "/") {
 		if segment == "" || segment == "." || segment == ".." {
-			return "", viteError(CodeInvalidState, "development base contains an invalid segment", nil)
+			return "", invalid
 		}
 	}
 	return "/" + escapePath(trimmed), nil

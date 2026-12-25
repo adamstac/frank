@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"frankgo.dev/frank"
+	"frankgo.dev/frank/inspection"
 	"frankgo.dev/frank/internal/buildidentity"
 )
 
-const childAdvice = "  run \"go run ./inspect\" in the project root to see its own error\n"
+const childAdvice = "  run \"go -C ROOT run ./inspect\" to see its own error\n"
 
 func runInspect(t *testing.T, root string, deps dependencies) string {
 	t.Helper()
@@ -26,10 +27,11 @@ func runInspect(t *testing.T, root string, deps dependencies) string {
 		if exit != 1 || stdout.Len() != 0 {
 			t.Fatalf("%s: exit=%d stdout=%q stderr=%q", name, exit, stdout.String(), stderr.String())
 		}
-		if name == commandRoutes && stderr.String() != shared {
-			t.Fatalf("routes stderr = %q, inspect stderr = %q", stderr.String(), shared)
+		text := strings.NewReplacer("help "+string(name), "help COMMAND", "-C "+quoted(root)+" ", "-C ROOT ").Replace(stderr.String())
+		if name == commandRoutes && text != shared {
+			t.Fatalf("routes stderr = %q, inspect stderr = %q", text, shared)
 		}
-		shared = stderr.String()
+		shared = text
 	}
 	return shared
 }
@@ -109,8 +111,8 @@ func TestChildFailureWithholdsOtherStderr(t *testing.T) {
 
 func TestBuildFailureNamesMissingEntrypoint(t *testing.T) {
 	const failed = "frank: build_failed: inspection adapter build failed\n"
-	const missing = "  there is no Go package at \"./inspect\" in the project root\n"
-	const advice = "  run \"go build ./inspect\" in the project root to see the full build error\n"
+	const missing = "  there is no Go package at \"./inspect\" in the project root\n  run \"frank help COMMAND\" to see the program to put there\n  if yours is somewhere else, add --entrypoint and its path from that root, such as ./cmd/inspect\n"
+	const advice = "  run \"go -C ROOT build ./inspect\" to see the full build error\n"
 	for _, tc := range []struct {
 		name  string
 		files []string
@@ -145,9 +147,10 @@ func TestBuildFailureNamesMissingEntrypoint(t *testing.T) {
 
 func TestProgramsThatAreNotEntrypointsAreExplained(t *testing.T) {
 	const identity = "frank: version_unavailable: Frank CLI and project module identities could not be verified\n"
+	const hint = "  an entrypoint is a program that builds the app and writes inspection.Encode's output, and nothing else, to stdout\n  run \"frank help COMMAND\" to see one\n"
 	for _, tc := range []struct{ name, source, want string }{
-		{"program without Frank", "package main\n\nfunc main() {}\n", identity + entrypointHint},
-		{"library", "package inspect\n", identity + entrypointHint},
+		{"program without Frank", "package main\n\nfunc main() {}\n", identity + hint},
+		{"library", "package inspect\n", identity + hint},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -167,12 +170,13 @@ func TestProgramsThatAreNotEntrypointsAreExplained(t *testing.T) {
 			}
 		})
 	}
-	for output, code := range map[string]cliCode{"listening on :8080\n": codeMalformedEnvelope, "{}\n": codeUnsupportedSchema} {
+	const escaping = `{"schema":"frank.inspect/v1","framework":"` + string(inspection.FrameworkVersion) + `","routes":[{"method":"GET","pattern":"/","name":"","source":{"file":"../web.go","line":1},"order":0}],"diagnostics":[]}`
+	for output, code := range map[string]cliCode{"listening on :8080\n": codeMalformedEnvelope, "{}\n": codeUnsupportedSchema, escaping: codeMalformedEnvelope} {
 		t.Run(string(code), func(t *testing.T) {
 			deps := testDependencies(func(context.Context, string, []string, string) (processResult, error) {
 				return processResult{stdout: []byte(output)}, nil
 			})
-			want := "frank: " + string(code) + ": inspection adapter returned an invalid envelope\n" + entrypointHint
+			want := "frank: " + string(code) + ": inspection adapter returned an invalid envelope\n" + hint
 			if got := runInspect(t, t.TempDir(), deps); got != want {
 				t.Fatalf("stderr = %q, want %q", got, want)
 			}
@@ -180,7 +184,7 @@ func TestProgramsThatAreNotEntrypointsAreExplained(t *testing.T) {
 	}
 }
 
-func TestIdentityHintIsEmptyForProgramsUsingFrank(t *testing.T) {
+func TestProgramsUsingFrankAreRecognized(t *testing.T) {
 	artifact := filepath.Join(t.TempDir(), "frank")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -188,7 +192,17 @@ func TestIdentityHintIsEmptyForProgramsUsingFrank(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build: %v: %s", err, result.stderr)
 	}
-	if got := identityHint(ctx, artifact); got != "" {
-		t.Fatalf("hint = %q", got)
+	if lacksFrank(ctx, artifact) {
+		t.Fatal("a program using Frank is said to lack it")
+	}
+}
+
+func TestAProgramThatCannotBeReadMayUseFrank(t *testing.T) {
+	artifact := filepath.Join(t.TempDir(), "server")
+	if err := os.WriteFile(artifact, []byte("\x00asm"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if lacksFrank(t.Context(), artifact) {
+		t.Error("an unreadable program is said to lack Frank")
 	}
 }

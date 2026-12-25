@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"frankgo.dev/frank/internal/buildidentity"
 	"frankgo.dev/frank/internal/devcoord"
 )
 
@@ -232,10 +233,10 @@ func TestDevKeepsHangupIgnoredUnderNohup(t *testing.T) {
 	root, _, _ := commandDevFixture(t)
 	run := func() (ignored bool) {
 		var stdout, stderr bytes.Buffer
-		if exit := runDev(context.Background(), []string{"--project-root", root}, &stdout, &stderr, func(context.Context, devcoord.Options) *devcoord.Error {
+		if exit := runDev(context.Background(), []string{"--project-root", root}, &stdout, &stderr, dependencies{development: func(context.Context, devcoord.Options) *devcoord.Error {
 			ignored = signal.Ignored(syscall.SIGHUP)
 			return nil
-		}); exit != 0 {
+		}}); exit != 0 {
 			t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 		}
 		return ignored
@@ -261,8 +262,8 @@ func TestDevKeepsHangupIgnoredUnderNohup(t *testing.T) {
 
 func TestDevNamesAMissingConfig(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	exit := runDev(context.Background(), []string{"--project-root", t.TempDir()}, &stdout, &stderr, nil)
-	if want := "frank: invalid_config: no frank.toml was found in the project root\n"; exit != 1 || stderr.String() != want {
+	exit := runDev(context.Background(), []string{"--project-root", t.TempDir()}, &stdout, &stderr, dependencies{startedAs: "frank"})
+	if want := "frank: invalid_config: no frank.toml was found in the project root\n  run \"frank help dev\" to see what to put there\n  if yours is somewhere else, pass its folder to --project-root\n"; exit != 1 || stderr.String() != want {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
 }
@@ -270,6 +271,9 @@ func TestDevNamesAMissingConfig(t *testing.T) {
 func TestDevUsageShowsAnExample(t *testing.T) {
 	const required = "--project-root is required"
 	const only = "dev takes only --project-root and one folder, as two separate arguments"
+	project := t.TempDir()
+	t.Chdir(project)
+	starts := map[string]string{"frank": "frank", "/bin/frank": "go run frankgo.dev/frank/cmd/frank@latest"}
 	for _, test := range []struct {
 		args []string
 		want string
@@ -285,10 +289,68 @@ func TestDevUsageShowsAnExample(t *testing.T) {
 		{[]string{"--project-root", ".", "--project-root", "."}, only},
 	} {
 		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
+			for startedAs, start := range starts {
+				var stdout, stderr bytes.Buffer
+				exit := runDev(context.Background(), test.args, &stdout, &stderr, dependencies{startedAs: startedAs})
+				if want := "frank: usage: " + test.want + "\n  example: " + start + " dev --project-root .\n"; exit != 2 || stdout.Len() != 0 || stderr.String() != want {
+					t.Fatalf("exit=%d stdout=%q stderr=%q\n want=%q", exit, stdout.String(), stderr.String(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestDevExplainsAVersionProblem(t *testing.T) {
+	withoutFrank := filepath.Join(t.TempDir(), "server")
+	if err := os.WriteFile(withoutFrank, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := buildidentity.Identity{Path: frankModule, Version: "v0.2.0", Sum: "h1:a"}
+	replaced := project
+	replaced.ReplacementPresent, replaced.ReplacementPath = true, "/private/secret"
+	const tool = "tool frankgo.dev/frank/cmd/frank\n"
+	const differ = "version_mismatch: Frank CLI version v0 and project version v0.2.0 differ\n"
+	for _, test := range []struct {
+		name, goMod string
+		project     buildidentity.Identity
+		cliErr      error
+		projectErr  error
+		want        string
+	}{
+		{"published", "", project, nil, nil, differ + "  run the project's own version instead:\n    go run frankgo.dev/frank/cmd/frank@v0.2.0 dev --project-root ..\n"},
+		{"replaced, with a tool", tool, replaced, nil, nil, differ + "  run the project's own version instead:\n    go -C .. tool frank dev --project-root .\n"},
+		{"replaced, without a tool", "", replaced, nil, nil, differ + "  first add frank to the project's go.mod as a tool:\n    go -C .. get -tool frankgo.dev/frank/cmd/frank@v0.2.0\n  then run it:\n    go -C .. tool frank dev --project-root .\n"},
+		{"a frank without a version", "", project, buildidentity.ErrUnavailable, nil, "version_unavailable: Frank CLI and project module identities could not be verified\n  this frank was built without its version\n  run the project's own version instead:\n    go run frankgo.dev/frank/cmd/frank@v0.2.0 dev --project-root ..\n"},
+		{"a server without Frank", "", project, nil, buildidentity.ErrUnavailable, "version_unavailable: dev.server_package \"./server\" doesn't use Frank; it must be the program that serves your app\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root, _, _ := commandDevFixture(t)
+			writeProjectFile(t, root, "go.mod", "module example.com/shop\n"+test.goMod)
+			t.Chdir(filepath.Join(root, "server"))
+			deps := testDependencies(nil)
+			running := deps.runningIdentity
+			deps.runningIdentity = func() (buildidentity.Identity, buildidentity.Source, error) {
+				identity, source, _ := running()
+				return identity, source, test.cliErr
+			}
+			deps.readArtifactIdentity = func(context.Context, string) (buildidentity.Identity, error) {
+				return test.project, test.projectErr
+			}
+			deps.development = func(ctx context.Context, options devcoord.Options) *devcoord.Error {
+				binary := filepath.Join(root, "missing")
+				if test.projectErr != nil {
+					binary = withoutFrank
+				}
+				err := options.VerifyIdentity(ctx, binary)
+				if err != nil && test.projectErr != nil && !errors.Is(err, test.projectErr) {
+					t.Errorf("cause=%v", err.Cause)
+				}
+				return err
+			}
 			var stdout, stderr bytes.Buffer
-			exit := runDev(context.Background(), test.args, &stdout, &stderr, nil)
-			if want := "frank: usage: " + test.want + "\n  example: go tool frank dev --project-root .\n"; exit != 2 || stdout.Len() != 0 || stderr.String() != want {
-				t.Fatalf("exit=%d stdout=%q stderr=%q\n want=%q", exit, stdout.String(), stderr.String(), want)
+			exit := runDev(context.Background(), []string{"--project-root", ".."}, &stdout, &stderr, deps)
+			if exit != 1 || stdout.Len() != 0 || stderr.String() != "frank: "+test.want {
+				t.Errorf("exit=%d stdout=%q stderr=%q\n want=%q", exit, stdout.String(), stderr.String(), test.want)
 			}
 		})
 	}

@@ -64,6 +64,18 @@ func TestErrorsPrintAStartThatWorks(t *testing.T) {
 			deps := offlineDependencies(t)
 			deps.startedAs = tc.startedAs
 			checkFailure(t, []string{"routes"}, deps, 1, `frank: invalid_entrypoint: project root ".." has no Go program in ./cmd/inspect`+"\n  run \""+tc.start+" help routes\" to see the program to put there\n"+elsewhereHint+foundRootHint)
+			for _, usage := range []struct {
+				args       []string
+				want, help string
+			}{
+				{nil, "no command given; commands are inspect, routes, dev and version", "help"},
+				{[]string{"rotues"}, `unknown command "rotues"; commands are inspect, routes, dev and version`, "help"},
+				{[]string{"routes", "-help"}, `unknown help flag "-help"`, "help routes"},
+				{[]string{"routes", "-h=1"}, "help flags take no value", "help routes"},
+				{[]string{"inspect", "-h", "--format", "json"}, "-h can't be combined with other arguments", "help inspect"},
+			} {
+				checkFailure(t, usage.args, deps, 2, "frank: usage: "+usage.want+"; run \""+tc.start+" "+usage.help+"\"\n")
+			}
 		})
 	}
 	const direct = "  add --project-root and your project's directory\n"

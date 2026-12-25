@@ -14,6 +14,8 @@ func TestSourceErrorsQuoteUnprintableFileNames(t *testing.T) {
 	for file, shown := range map[string]string{
 		"a\x1b[31mred.go": `"a\x1b[31mred.go"`,
 		"a\u202eb.go":     `"a\u202eb.go"`,
+		"a.go:1: b.go":    `"a.go:1: b.go"`,
+		"a  b.go":         `"a  b.go"`,
 		"café menu.go":    "café menu.go",
 	} {
 		_, err := normalizeSource(context.Background(), root, frank.Route{Method: "GET", Pattern: "/x", Source: frank.Source{File: filepath.Join(root, file), Line: 7}})

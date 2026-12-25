@@ -66,7 +66,7 @@ type Error struct {
 
 func (e *Error) Error() string {
 	if e == nil {
-		return "nil *view.Error returned as an error"
+		return "nil *view.Error returned as an error; return a plain nil instead"
 	}
 	return string(e.Code) + ": " + e.Message
 }
@@ -86,11 +86,11 @@ type Renderer struct {
 // New clones an application-owned template set.
 func New(templates *template.Template) (*Renderer, error) {
 	if templates == nil {
-		return nil, viewError(CodeInvalidState, "templates are required", nil)
+		return nil, viewError(CodeInvalidState, "nil templates; parse them with template.ParseFS and check its error", nil)
 	}
 	cloned, err := clone(templates)
 	if err != nil {
-		return nil, viewError(CodeInvalidState, "templates cannot be cloned; they may already have been executed, so call New before executing them", fmt.Errorf("clone templates: %w", err))
+		return nil, viewError(CodeInvalidState, "templates cannot be cloned; make them with template.ParseFS, and call New before executing them", fmt.Errorf("clone templates: %w", err))
 	}
 	return &Renderer{templates: cloned, defined: definitionsOf(cloned)}, nil
 }
@@ -110,8 +110,13 @@ func clone(templates *template.Template) (cloned *template.Template, err error) 
 // from a request, a visitor's text can therefore appear in your logs.
 func (r *Renderer) Render(w http.ResponseWriter, status int, name string, data any) error {
 
-	if r == nil || r.templates == nil || nilInterface(w) {
-		return viewError(CodeInvalidState, "renderer and response writer are required", nil)
+	switch {
+	case r == nil:
+		return viewError(CodeInvalidState, "nil renderer; create one with view.New and check its error", nil)
+	case r.templates == nil:
+		return viewError(CodeInvalidState, "zero-value renderer; create one with view.New", nil)
+	case nilInterface(w):
+		return viewError(CodeInvalidState, "nil response writer; pass the Response of the handler's Ctx", nil)
 	}
 	if status < 200 || status > 599 || status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified {
 		return viewError(CodeInvalidStatus, fmt.Sprintf("status %d cannot carry a rendered body; use 200 to 599, except 204, 205 and 304", status), nil)
@@ -130,7 +135,7 @@ func (r *Renderer) Render(w http.ResponseWriter, status int, name string, data a
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		return viewError(CodeWriteFailed, "rendered response write failed", fmt.Errorf("write rendered response: %w", err))
+		return viewError(CodeWriteFailed, "rendered response write failed; usually the visitor left, and there's nothing to do; otherwise, unwrap this error for the reason", fmt.Errorf("write rendered response: %w", err))
 	}
 	return nil
 }

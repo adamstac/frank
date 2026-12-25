@@ -10,8 +10,40 @@
 //   - Link to a named route: [App.Path].
 //   - Find out why a request failed: [WithErrorHandler].
 //
+// Before you run "go tool frank", add it to your module once. That can also update
+// Frank, unless you add @ and the version you use to the end:
+//
+//	go get -tool frankgo.dev/frank/cmd/frank
+//
 // Packages frank, view and inspection have runnable examples in their
 // example_test.go files.
+//
+// # Guides
+//
+// Frank's guides come with this module as Markdown files, with all of their
+// code. This command prints their folder:
+//
+//	go list -mod=readonly -m -f '{{.Dir}}/guides' frankgo.dev/frank
+//
+// If it prints only /guides, run "go mod download frankgo.dev/frank" and try
+// again. A project with a vendor folder needs that when Frank isn't in Go's
+// module cache.
+//
+//   - start.md builds a small app with named routes, a page, CSS and tests.
+//   - routes.md covers names, links, groups and mistakes found at build time.
+//   - views.md covers templates, CSS and embedding files.
+//   - forms.md covers checking input, refusing posts from other websites,
+//     security headers, error pages, logging and server timeouts.
+//   - frontend.md covers TypeScript, npm and Vite, from hot reload to one binary.
+//   - frameworks.md covers React, Vue, Svelte, Solid, Preact, Tailwind CSS and
+//     htmx, or no build step at all.
+//   - development.md covers running the server with "go tool frank dev".
+//   - inspection.md covers the list of routes as a table or JSON.
+//
+// The files that the guides print are in _examples, in the same folder. Go keeps
+// downloaded modules read-only, so run "chmod -R u+w" on your copy of an example
+// before you change it. Without a network, put GOPROXY=off in front of a guide's
+// go get commands, and Go uses the modules it already has.
 //
 // # Application shape
 //
@@ -57,12 +89,18 @@
 // # When something fails
 //
 // Declarations such as [App.Get] return an error, and [App.Build] returns
-// every problem at once, with the file and line of each. Check both.
+// every problem at once, with the file and line of each. Check both. An app that
+// is served before Build succeeds answers every request with status 500, and
+// says why once, to your logger or else to standard error.
 //
 // When a handler returns an error before the response starts, the visitor gets
-// a short JSON body without the cause. Frank discards the error itself unless
-// you ask for it. [WithLogger] logs that a handler failed, with its route and
-// status but not the error. To read the error, set [WithErrorHandler]:
+// a short JSON body without the cause. If the status is 500 or more, Frank
+// writes a handler_error line to standard error, with the method, the route
+// pattern and the status. Under frank dev, the line has the error too.
+// Elsewhere it leaves the error out, because an error's text can hold visitors'
+// data. [WithLogger] sends that event, and the events for other statuses, to
+// your logger instead. To read the error in production, set [WithErrorHandler],
+// which also stops the line on standard error:
 //
 //	app, err := frank.New(
 //		frank.WithLogger(slog.Default()),
@@ -79,8 +117,12 @@
 // [errors.Unwrap] on its Error gives the reason. The reason can hold visitors'
 // data, so treat it as private.
 //
+// Frank doesn't catch panics. If a handler panics, net/http's server logs the
+// panic with its value, which can hold visitors' data too.
+//
 // If a route is missing or answers the wrong path, list the app's routes with
-// "go tool frank routes". Package inspection shows the program it needs.
+// "go tool frank routes". Package inspection shows the program it needs. If
+// "go tool frank dev" stops, its last lines say why and what to do next.
 package frank
 
 import (
@@ -94,6 +136,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -106,6 +149,8 @@ import (
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
+
+	"frankgo.dev/frank/internal/plaintext"
 )
 
 // Handler is a Frank HTTP handler.
@@ -117,10 +162,18 @@ type Middleware func(http.Handler) http.Handler
 // Ctx contains only HTTP request state.
 //
 // To flush, hijack or set deadlines, pass Response to
-// [http.NewResponseController] and check the error. In a route handler,
-// Response always has Flush and Hijack methods, so a type assertion succeeds
-// even when the connection can't do either. It has no ReadFrom, so large copies
-// go through a buffer, and it has no Push.
+// [http.NewResponseController] and check the error. When Frank refuses a route
+// handler's flush or hijack, the error matches [http.ErrNotSupported] with
+// [errors.Is], but not with ==, and its text says why. A refused deadline gets
+// only net/http's "feature not supported". Then check that every middleware's
+// writer has an Unwrap method, and that the route isn't inside
+// [http.TimeoutHandler]; in a test, use httptest.NewServer. Once a response has
+// started, an error handler's Response refuses all of them with that same short
+// text.
+//
+// In a route handler, Response always has Flush and Hijack methods, so a type
+// assertion succeeds even when the connection can't do either. It has no
+// ReadFrom, so large copies go through a buffer, and it has no Push.
 //
 // Libraries that look for Flush and Hijack can be misled when middleware hides
 // the connection, as [http.TimeoutHandler] and loggers without an Unwrap method
@@ -153,11 +206,7 @@ func (s Source) short() string {
 	if s.File == "" {
 		return ""
 	}
-	file := filepath.Base(s.File)
-	if !utf8.ValidString(file) || strings.ContainsFunc(file, func(r rune) bool { return !unicode.IsPrint(r) }) {
-		file = strconv.Quote(file)
-	}
-	return fmt.Sprintf("%s:%d", file, s.Line)
+	return fmt.Sprintf("%s:%d", plaintext.File(filepath.Base(s.File)), s.Line)
 }
 
 // Route is immutable route metadata returned by an App.
@@ -202,11 +251,11 @@ type BuildError struct{ Diagnostics []Diagnostic }
 
 func (e *BuildError) Error() string {
 	if e == nil {
-		return "nil *frank.BuildError returned as an error"
+		return "nil *frank.BuildError returned as an error; return a plain nil instead"
 	}
 	total := len(e.Diagnostics)
 	if total == 0 {
-		return "frank build failed"
+		return "frank build failed without diagnostics; only App.Build makes a complete BuildError"
 	}
 	noun := "diagnostics"
 	if total == 1 {
@@ -223,7 +272,11 @@ func (e *BuildError) Error() string {
 	return b.String()
 }
 
-// Failure describes a known public HTTP failure.
+// Failure describes a known public HTTP failure. Set Status from 400 to 599, Code
+// and Public. If any of them is missing or out of range, Frank treats the error
+// as unknown: its log line and its own JSON say 500, and Error starts by saying
+// that the Failure is incomplete. An error handler decides for itself what
+// visitors get.
 type Failure struct {
 	Status       int
 	Code, Public string
@@ -232,12 +285,20 @@ type Failure struct {
 
 func (e *Failure) Error() string {
 	if e == nil {
-		return "nil *frank.Failure returned as an error"
+		return "nil *frank.Failure returned as an error; return a plain nil instead"
 	}
+	text := e.Public
 	if e.Cause != nil {
-		return e.Cause.Error()
+		text = e.Cause.Error()
 	}
-	return e.Public
+	if e.Status >= 400 && e.Status <= 599 && e.Code != "" && e.Public != "" {
+		return text
+	}
+	const incomplete = "incomplete frank.Failure: set Status from 400 to 599, Code and Public"
+	if text == "" {
+		return incomplete
+	}
+	return incomplete + ": " + text
 }
 func (e *Failure) Unwrap() error {
 	if e == nil {
@@ -252,7 +313,7 @@ type DiagnosticError struct{ Diagnostic Diagnostic }
 
 func (e *DiagnosticError) Error() string {
 	if e == nil {
-		return "nil *frank.DiagnosticError returned as an error"
+		return "nil *frank.DiagnosticError returned as an error; return a plain nil instead"
 	}
 	return e.Diagnostic.text()
 }
@@ -303,7 +364,7 @@ const (
 
 func (e *StateError) Error() string {
 	if e == nil {
-		return "nil *frank.StateError returned as an error"
+		return "nil *frank.StateError returned as an error; return a plain nil instead"
 	}
 	return e.Code + ": " + e.Message
 }
@@ -334,8 +395,12 @@ type groupOptions struct {
 // App owns declarations and publishes frozen serving state after Build.
 type App struct {
 	mu               sync.RWMutex
+	building         bool
 	built            atomic.Pointer[graph]
+	saidUnbuilt      atomic.Bool
 	logger           *slog.Logger
+	hasLogger        bool
+	dev              bool
 	errorHandler     func(*Ctx, error)
 	middleware       []Middleware
 	declarations     []declaration
@@ -363,10 +428,10 @@ type Group struct {
 
 // New constructs an inert App.
 func New(options ...Option) (*App, error) {
-	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), dev: os.Getenv(devVariable) != ""}
 	for i, option := range options {
 		if option == nil {
-			return nil, fmt.Errorf("apply app option %d: %w", i, &StateError{Code: string(StateInvalid), Message: "nil app option"})
+			return nil, fmt.Errorf("apply app option %d: %w", i, &StateError{Code: string(StateInvalid), Message: "app option must not be nil; pass one such as frank.WithLogger(logger), or leave it out"})
 		}
 		if err := option(a); err != nil {
 			return nil, fmt.Errorf("apply app option %d: %w", i, err)
@@ -376,7 +441,17 @@ func New(options ...Option) (*App, error) {
 }
 
 // WithLogger sets the logger for Frank's events. Without it, Frank discards
-// every event.
+// them, with two exceptions, which go to standard error. If [WithErrorHandler]
+// isn't set either, an error with status 500 or more writes one handler_error
+// line. That line has only the method, the route pattern and the status, and one
+// line per process says how to log the error. A [context.Canceled] after the
+// visitor has left writes none. The other exception is app_not_built, which
+// [App.ServeHTTP] describes.
+//
+// Writing to standard error has the limits of Go's log package. If it's a pipe
+// that nobody reads, failing requests wait once it's full. If the pipe's reader
+// has gone, the process ends. With any logger here, even one that discards
+// everything, Frank writes nothing there for this app.
 //
 // Frank logs one handler_error event for each error a handler returns. The
 // event records whether the response had started (committed), whether the error
@@ -384,13 +459,21 @@ func New(options ...Option) (*App, error) {
 // method and the matched route pattern. It leaves out the URL and the error
 // text, because both can hold private data. To log the cause, use
 // [WithErrorHandler]. If Frank then can't write its own JSON response, it also
-// logs handler_response_write_failed.
+// logs handler_response_write_failed. Usually the visitor left, and there's nothing
+// to do.
+//
+// Under frank dev, handler_error also has the error's text, here and on
+// standard error. If unwrapping the error gives text that it leaves out, such
+// as the reason behind an error from the view package, the event has that too,
+// as cause. Frank does this for every app that [New] makes while the
+// FRANK_DEV_READY_TOKEN environment variable is set. The frank dev command sets
+// it. Never set it in production, because it puts visitors' data in your logs.
 func WithLogger(logger *slog.Logger) Option {
 	return func(a *App) error {
 		if logger == nil {
-			return &StateError{Code: string(StateInvalid), Message: "logger must not be nil"}
+			return &StateError{Code: string(StateInvalid), Message: "logger must not be nil; pass one such as slog.Default(), or leave out WithLogger"}
 		}
-		return a.configure(func() { a.logger = logger })
+		return a.configure(func() { a.logger, a.hasLogger = logger, true })
 	}
 }
 
@@ -430,7 +513,7 @@ func WithLogger(logger *slog.Logger) Option {
 func WithErrorHandler(handle func(c *Ctx, err error)) Option {
 	return func(a *App) error {
 		if handle == nil {
-			return &StateError{Code: string(StateInvalid), Message: "error handler must not be nil"}
+			return &StateError{Code: string(StateInvalid), Message: "error handler must not be nil; pass a func(*frank.Ctx, error), or leave out WithErrorHandler"}
 		}
 		return a.configure(func() { a.errorHandler = handle })
 	}
@@ -440,7 +523,10 @@ func (a *App) configure(set func()) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.frozen() {
-		return frozen("options")
+		return frozen("options" + at(callerSource(3)))
+	}
+	if a.building {
+		return a.refuseWhileBuilding("options", callerSource(3))
 	}
 	set()
 	return nil
@@ -455,7 +541,8 @@ func RouteMiddleware(middleware ...Middleware) RouteOption {
 	return func(o *routeOptions) error { o.middleware = append(o.middleware, copyMiddleware...); return nil }
 }
 
-// NamePrefix assigns a group name prefix.
+// NamePrefix assigns a group name prefix. Frank adds it as it is, without a dot:
+// NamePrefix("users.") and Name("edit") make "users.edit".
 func NamePrefix(prefix string) GroupOption {
 	return func(o *groupOptions) error { o.namePrefix = prefix; return nil }
 }
@@ -482,6 +569,16 @@ func (a *App) declarationError(code DiagnosticCode, message string, source Sourc
 	return &DiagnosticError{Diagnostic: d}
 }
 
+func (a *App) refuseWhileBuilding(declared string, source Source) error {
+	message := "cannot add " + declared + " while Build is running; do that before calling Build, not inside middleware"
+	for _, d := range a.diagnostics {
+		if d.Message == message && d.Source == source {
+			return &DiagnosticError{Diagnostic: d}
+		}
+	}
+	return a.declarationError(DiagnosticInvalidState, message, source)
+}
+
 func validMethod(method string) bool {
 	if method == "" {
 		return false
@@ -503,8 +600,23 @@ func firstSpace(s string) (space rune, found bool) {
 	return 0, false
 }
 
+func escapePercent(s string) string {
+	var b strings.Builder
+	for i := range len(s) {
+		b.WriteByte(s[i])
+		if s[i] == '%' && (i+2 >= len(s) || !isHex(s[i+1]) || !isHex(s[i+2])) {
+			b.WriteString("25")
+		}
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
 func validatePattern(pattern string) bool {
-	if !strings.HasPrefix(pattern, "/") || strings.ContainsAny(pattern, "?#") {
+	if !strings.HasPrefix(pattern, "/") || strings.ContainsAny(pattern, "?#") || escapePercent(pattern) != pattern {
 		return false
 	}
 	defer func() { recover() }()
@@ -541,11 +653,14 @@ func (a *App) Use(middleware ...Middleware) error {
 		return &StateError{Code: string(StateInvalid), Message: zeroApp}
 	}
 	if a.frozen() {
-		return frozen("app middleware")
+		return frozen("app middleware" + at(callerSource(2)))
+	}
+	if a.building {
+		return a.refuseWhileBuilding("app middleware", callerSource(2))
 	}
 	for _, m := range middleware {
 		if m == nil {
-			return a.declarationError(DiagnosticNilMiddleware, "app middleware must not be nil", callerSource(2))
+			return a.declarationError(DiagnosticNilMiddleware, "app middleware must not be nil"+middlewareAdvice, callerSource(2))
 		}
 	}
 	a.middleware = append(a.middleware, middleware...)
@@ -568,32 +683,39 @@ func (a *App) handle(method, pattern string, h Handler, pathPrefix, namePrefix s
 		return &StateError{Code: string(StateInvalid), Message: zeroApp}
 	}
 	if a.frozen() {
-		return frozen(fmt.Sprintf("route %q", method+" "+pathPrefix+pattern))
+		return frozen(fmt.Sprintf("route %s", shown(method+" "+pathPrefix+pattern)))
 	}
 	effective := pathPrefix + pattern
 	key := method + " " + effective
+	if a.building {
+		return a.refuseWhileBuilding(fmt.Sprintf("route %s", shown(key)), source)
+	}
 	if h == nil {
-		return a.declarationError(DiagnosticNilHandler, fmt.Sprintf("handler for route %q must not be nil", key), source)
+		return a.declarationError(DiagnosticNilHandler, fmt.Sprintf("handler for route %s must not be nil; pass a func(*frank.Ctx) error", shown(key)), source)
 	}
 	if !validMethod(method) {
-		return a.declarationError(DiagnosticInvalidMethod, fmt.Sprintf("method %q for pattern %q must be an RFC 9110 token", method, effective), source)
+		return a.declarationError(DiagnosticInvalidMethod, fmt.Sprintf("method %s for pattern %s must be one HTTP method, such as \"GET\"", shown(method), shown(effective)), source)
 	}
 	_, spaced := firstSpace(pattern)
 	if spaced || pathPrefix != "" && !strings.HasPrefix(pattern, "/") || !patternValid(effective) {
-		return a.declarationError(DiagnosticInvalidPattern, patternMessage(pattern, pathPrefix), source)
+		message := patternMessage(pattern, pathPrefix)
+		if pattern == "" && pathPrefix != "" {
+			message += fmt.Sprintf("; for %s itself, declare it on the App, which doesn't add the group's middleware or name prefix", shown(pathPrefix))
+		}
+		return a.declarationError(DiagnosticInvalidPattern, message, source)
 	}
 	o := routeOptions{}
 	for i, option := range options {
 		if option == nil {
-			return a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for route %q must not be nil", key), source)
+			return a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for route %s must not be nil; pass one such as frank.Name(\"home\"), or leave it out", shown(key)), source)
 		}
 		if err := option(&o); err != nil {
-			return fmt.Errorf("apply route option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for route %q is invalid", key), source))
+			return fmt.Errorf("apply route option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for route %s is invalid; use only the options that Frank provides", shown(key)), source))
 		}
 	}
 	for _, m := range append(slices.Clone(groupMiddleware), o.middleware...) {
 		if m == nil {
-			return a.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for route %q must not be nil", key), source)
+			return a.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for route %s must not be nil"+middlewareAdvice, shown(key)), source)
 		}
 	}
 	name := o.name
@@ -643,27 +765,28 @@ func (a *App) Group(prefix string, options ...GroupOption) (*Group, error) {
 		return nil, &StateError{Code: string(StateInvalid), Message: zeroApp}
 	}
 	if a.frozen() {
-		return nil, frozen(fmt.Sprintf("group %q", prefix))
+		return nil, frozen(fmt.Sprintf("group %s", shown(prefix)))
 	}
 	source := callerSource(2)
-	if space, found := firstSpace(prefix); found {
-		return nil, a.declarationError(DiagnosticInvalidGroupPrefix, fmt.Sprintf("group prefix %q must be a static path without trailing slash or white space, but has %U", prefix, space), source)
+	if a.building {
+		return nil, a.refuseWhileBuilding(fmt.Sprintf("group %s", shown(prefix)), source)
 	}
-	if prefix == "" || !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.ContainsAny(prefix, "{}?#") || !patternValid(prefix+"/") {
-		return nil, a.declarationError(DiagnosticInvalidGroupPrefix, fmt.Sprintf("group prefix %q must be a static path without trailing slash", prefix), source)
+	_, spaced := firstSpace(prefix)
+	if spaced || prefix == "" || !strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.ContainsAny(prefix, "{}?#") || !patternValid(prefix+"/") {
+		return nil, a.declarationError(DiagnosticInvalidGroupPrefix, prefixMessage(prefix), source)
 	}
 	o := groupOptions{}
 	for i, option := range options {
 		if option == nil {
-			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for group %q must not be nil", prefix), source))
+			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for group %s must not be nil; pass one such as frank.NamePrefix(\"api.\"), or leave it out", shown(prefix)), source))
 		}
 		if err := option(&o); err != nil {
-			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for group %q is invalid", prefix), source))
+			return nil, fmt.Errorf("apply group option %d: %w", i, a.declarationError(DiagnosticInvalidState, fmt.Sprintf("option for group %s is invalid; use only the options that Frank provides", shown(prefix)), source))
 		}
 	}
 	for _, m := range o.middleware {
 		if m == nil {
-			return nil, a.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for group %q must not be nil", prefix), source)
+			return nil, a.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for group %s must not be nil"+middlewareAdvice, shown(prefix)), source)
 		}
 	}
 	a.revision++
@@ -679,11 +802,14 @@ func (g *Group) Use(middleware ...Middleware) error {
 	g.app.mu.Lock()
 	defer g.app.mu.Unlock()
 	if g.app.frozen() {
-		return frozen(fmt.Sprintf("middleware for group %q", g.prefix))
+		return frozen(fmt.Sprintf("middleware for group %s", shown(g.prefix)))
+	}
+	if g.app.building {
+		return g.app.refuseWhileBuilding(fmt.Sprintf("middleware for group %s", shown(g.prefix)), callerSource(2))
 	}
 	for _, m := range middleware {
 		if m == nil {
-			return g.app.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for group %q must not be nil", g.prefix), callerSource(2))
+			return g.app.declarationError(DiagnosticNilMiddleware, fmt.Sprintf("middleware for group %s must not be nil"+middlewareAdvice, shown(g.prefix)), callerSource(2))
 		}
 	}
 	g.middleware = append(g.middleware, middleware...)
@@ -742,46 +868,16 @@ func (a *App) Build() error {
 	if a.frozen() {
 		return nil
 	}
+	if a.building {
+		return &StateError{Code: string(StateGraphUnbuilt), Message: "Build is already running; call it once, not inside middleware, and check the error of that call"}
+	}
 	if a.buildRevision == a.revision && a.buildErr != nil {
 		return cloneBuildError(a.buildErr)
 	}
-	diagnostics := slices.Clone(a.diagnostics)
-	seenRoute, seenName := map[string]Route{}, map[string]Route{}
-	mux := http.NewServeMux()
-	var registered []Route
-	for _, d := range a.declarations {
-		key := d.route.Method + " " + d.route.Pattern
-		first, duplicateRoute := seenRoute[key]
-		if duplicateRoute {
-			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateRoute), Message: fmt.Sprintf("route %q is already declared%s", key, at(first.Source)), Source: d.route.Source, Order: d.route.Order})
-		} else {
-			seenRoute[key] = d.route
-		}
-		if d.route.Name != "" {
-			if first, ok := seenName[d.route.Name]; ok {
-				diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateName), Message: fmt.Sprintf("route name %q is already used%s", d.route.Name, at(first.Source)), Source: d.route.Source, Order: d.route.Order})
-			} else {
-				seenName[d.route.Name] = d.route
-			}
-		}
-		if duplicateRoute {
-			continue
-		}
-		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.serveHandler(w, r, d.handler, d.route.Pattern) }))
-		chain := append(slices.Clone(a.middleware), d.middleware...)
-		for i := len(chain) - 1; i >= 0; i-- {
-			h = chain[i](h)
-			if nilHandler(h) {
-				diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticNilMiddleware), Message: fmt.Sprintf("middleware %d of %d for route %q returned a nil handler", i+1, len(chain), key), Source: d.route.Source, Order: d.route.Order})
-				h = http.NotFoundHandler()
-			}
-		}
-		if err := safeMuxHandle(mux, key, h); err != nil {
-			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticRouteConflict), Message: conflictMessage(key, registered), Source: d.route.Source, Order: d.route.Order})
-		} else {
-			registered = append(registered, d.route)
-		}
-	}
+	a.building = true
+	defer func() { a.building = false }()
+	mux, conflicts := a.assemble()
+	diagnostics := append(slices.Clone(a.diagnostics), conflicts...)
 	sort.SliceStable(diagnostics, func(i, j int) bool { return diagLess(diagnostics[i], diagnostics[j]) })
 	a.buildRevision = a.revision
 	a.buildDiagnostics = slices.Clone(diagnostics)
@@ -809,6 +905,48 @@ func (a *App) Build() error {
 	a.buildErr = nil
 	a.built.Store(&graph{routes: routes, mux: mux})
 	return nil
+}
+
+func (a *App) assemble() (mux *http.ServeMux, diagnostics []Diagnostic) {
+	a.mu.Unlock()
+	defer a.mu.Lock()
+	seenRoute, seenName := map[string]Route{}, map[string]Route{}
+	mux = http.NewServeMux()
+	var registered []Route
+	for _, d := range a.declarations {
+		key := d.route.Method + " " + d.route.Pattern
+		first, duplicateRoute := seenRoute[key]
+		if duplicateRoute {
+			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateRoute), Message: fmt.Sprintf("change or remove route %s, because it is already declared%s", shown(key), at(first.Source)), Source: d.route.Source, Order: d.route.Order})
+		} else {
+			seenRoute[key] = d.route
+		}
+		if d.route.Name != "" {
+			if first, ok := seenName[d.route.Name]; ok {
+				diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticDuplicateName), Message: fmt.Sprintf("change or remove route name %s, because it is already used%s", shown(d.route.Name), at(first.Source)), Source: d.route.Source, Order: d.route.Order})
+			} else {
+				seenName[d.route.Name] = d.route
+			}
+		}
+		if duplicateRoute {
+			continue
+		}
+		h := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.serveHandler(w, r, d.handler, d.route) }))
+		chain := append(slices.Clone(a.middleware), d.middleware...)
+		for i := len(chain) - 1; i >= 0; i-- {
+			h = chain[i](h)
+			if nilHandler(h) {
+				diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticNilMiddleware), Message: fmt.Sprintf("middleware %d of %d (App.Use first, then the group's, then the route's) for route %s returned a nil handler; make it return an http.Handler", i+1, len(chain), shown(key)), Source: d.route.Source, Order: d.route.Order})
+				h = http.NotFoundHandler()
+			}
+		}
+		if err := safeMuxHandle(mux, key, h); err != nil {
+			diagnostics = append(diagnostics, Diagnostic{Code: string(DiagnosticRouteConflict), Message: conflictMessage(key, registered), Source: d.route.Source, Order: d.route.Order})
+		} else {
+			registered = append(registered, d.route)
+		}
+	}
+	return mux, diagnostics
 }
 
 func nilHandler(h http.Handler) bool {
@@ -857,7 +995,7 @@ func (a *App) builtRoutes() ([]Route, error) {
 	if a.logger == nil {
 		return nil, &StateError{Code: string(StateInvalid), Message: zeroApp}
 	}
-	return nil, &StateError{Code: string(StateGraphUnbuilt), Message: "the app is not built; call Build first and check its error"}
+	return nil, &StateError{Code: string(StateGraphUnbuilt), Message: "the app is not built; call Build first and check its error, or in middleware call this inside the handler it returns"}
 }
 
 // Diagnostics returns a defensive diagnostic copy.
@@ -873,14 +1011,19 @@ func (a *App) Diagnostics() []Diagnostic {
 	return slices.Clone(a.diagnostics)
 }
 
-// ServeHTTP serves only frozen state.
+// ServeHTTP serves only frozen state. Before Build succeeds, it answers every
+// request with status 500. The first time, it also logs app_not_built, with the
+// reason: Build's error, or that the app is not built. Without [WithLogger],
+// that line goes to standard error.
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
+		terminal.appNotBuilt(r.Context(), &terminal.saidNil, nilApp)
 		http.Error(w, "Internal Server Error", 500)
 		return
 	}
 	built := a.built.Load()
 	if built == nil {
+		a.sayUnbuilt(r.Context())
 		http.Error(w, "Internal Server Error", 500)
 		return
 	}
@@ -890,7 +1033,31 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	built.mux.ServeHTTP(w, r)
 }
 
-func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler, pattern string) {
+func (a *App) sayUnbuilt(ctx context.Context) {
+	if a.saidUnbuilt.Load() || !a.mu.TryRLock() {
+		return
+	}
+	silent, logger, hasLogger, err := a.frozen() || a.building, a.logger, a.hasLogger, a.buildErr
+	a.mu.RUnlock()
+	if logger == nil {
+		terminal.appNotBuilt(ctx, &terminal.saidZero, zeroApp)
+		return
+	}
+	if silent || !a.saidUnbuilt.CompareAndSwap(false, true) {
+		return
+	}
+	reason := "the app is not built; call Build and check its error before serving"
+	if err != nil {
+		reason = err.Error()
+	}
+	if hasLogger {
+		logger.ErrorContext(ctx, "app_not_built", "reason", reason)
+		return
+	}
+	terminal.write(ctx, "app_not_built", []any{"reason", reason})
+}
+
+func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler, route Route) {
 	tw := &trackingWriter{ResponseWriter: w, request: r}
 	defer tw.endCloseNotify()
 	saved := saveBodyHeaders(w.Header())
@@ -908,7 +1075,12 @@ func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler, pa
 	if known {
 		class = handlerClassKnown
 	}
-	a.logger.ErrorContext(r.Context(), "handler_error", "committed", tw.committed, "class", string(class), "status", status, "code", map[bool]string{true: code, false: ""}[known], "method", r.Method, "route_pattern", pattern)
+	if a.hasLogger {
+		attributes := []any{"committed", tw.committed, "class", string(class), "status", status, "code", map[bool]string{true: code, false: ""}[known], "method", r.Method, "route_pattern", route.Pattern}
+		a.logger.ErrorContext(r.Context(), "handler_error", append(attributes, a.errorText(err)...)...)
+	} else if a.errorHandler == nil && status >= 500 && !visitorLeft(r, err) {
+		terminal.handlerError(r.Context(), route, status, a.errorText(err))
+	}
 	if !tw.committed {
 		restoreBodyHeaders(w.Header(), saved)
 	}
@@ -941,6 +1113,73 @@ func (a *App) serveHandler(w http.ResponseWriter, r *http.Request, h Handler, pa
 	}
 }
 
+func visitorLeft(r *http.Request, err error) bool {
+	return r.Context().Err() != nil && errors.Is(err, context.Canceled)
+}
+
+const devVariable = "FRANK_DEV_READY_TOKEN"
+
+func (a *App) errorText(err error) (attributes []any) {
+	if !a.dev {
+		return nil
+	}
+	defer func() { _ = recover() }()
+	text := fmt.Sprint(err)
+	attributes = []any{"error", text}
+	if cause := hiddenCause(err, text); cause != "" {
+		attributes = append(attributes, "cause", cause)
+	}
+	return attributes
+}
+
+func hiddenCause(err error, shown string) string {
+	var causes []error
+	switch err := err.(type) {
+	case interface{ Unwrap() error }:
+		causes = []error{err.Unwrap()}
+	case interface{ Unwrap() []error }:
+		causes = err.Unwrap()
+	}
+	for _, cause := range causes {
+		if cause == nil {
+			continue
+		}
+		if text := fmt.Sprint(cause); !strings.Contains(shown, text) {
+			return text
+		}
+		if text := hiddenCause(cause, shown); text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
+var terminal stderrLog
+
+type stderrLog struct {
+	hinted, saidNil, saidZero atomic.Bool
+}
+
+const errorHint = "the error isn't shown, because it can hold visitors' data; to log it, pass frank.WithErrorHandler(func(c *frank.Ctx, err error) { log.Print(err) }) to frank.New"
+
+func (l *stderrLog) handlerError(ctx context.Context, route Route, status int, errorText []any) {
+	attributes := []any{"method", route.Method, "route_pattern", route.Pattern, "status", status}
+	if errorText == nil && l.hinted.CompareAndSwap(false, true) {
+		errorText = []any{"hint", errorHint}
+	}
+	l.write(ctx, "handler_error", append(attributes, errorText...))
+}
+
+func (l *stderrLog) appNotBuilt(ctx context.Context, said *atomic.Bool, reason string) {
+	if said.CompareAndSwap(false, true) {
+		l.write(ctx, "app_not_built", []any{"reason", reason})
+	}
+}
+
+func (l *stderrLog) write(ctx context.Context, event string, attributes []any) {
+	slog.New(slog.NewTextHandler(os.Stderr, nil)).ErrorContext(ctx, event, attributes...)
+}
+
 type handlerClass string
 
 const (
@@ -967,7 +1206,9 @@ func restoreBodyHeaders(header http.Header, saved [len(bodyHeaders)][]string) {
 	}
 }
 
-var errResponseStarted = errors.New("response already started")
+const startedAdvice = "; for an error handler to answer, the handler must not write, flush or hijack before it returns the error"
+
+var errResponseStarted = errors.New("response already started" + startedAdvice)
 
 type sealedWriter struct{ header http.Header }
 
@@ -1018,6 +1259,7 @@ func (w *trackingWriter) FlushError() error {
 		err := f.FlushError()
 		if errors.Is(err, http.ErrNotSupported) {
 			w.committed = before
+			return explainRefusal("flush", "FlushError", target, err)
 		}
 		return err
 	}
@@ -1026,7 +1268,7 @@ func (w *trackingWriter) FlushError() error {
 		return nil
 	}
 	w.committed = before
-	return http.ErrNotSupported
+	return hiddenConnection(w.ResponseWriter, "flush", "http.Flusher")
 }
 
 func flushTarget(w http.ResponseWriter) http.ResponseWriter {
@@ -1045,13 +1287,76 @@ func flushTarget(w http.ResponseWriter) http.ResponseWriter {
 func (w *trackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	h := hijackTarget(w.ResponseWriter)
 	if h == nil {
-		return nil, nil, http.ErrNotSupported
+		if w.overHTTP2() {
+			return nil, nil, errHijackHTTP2
+		}
+		return nil, nil, hiddenConnection(w.ResponseWriter, "hijack", "http.Hijacker")
 	}
 	c, b, err := h.Hijack()
-	if err == nil {
+	switch {
+	case err == nil:
 		w.committed = true
+	case bareRefusal(err) && w.overHTTP2():
+		err = errHijackHTTP2
+	default:
+		err = explainRefusal("hijack", "Hijack", h, err)
 	}
 	return c, b, err
+}
+
+var errHijackHTTP2 = fmt.Errorf("%w: can't hijack an HTTP/2 connection, with or without middleware; the client must use HTTP/1.1", http.ErrNotSupported)
+
+func (w *trackingWriter) overHTTP2() bool {
+	if w.request.ProtoMajor == 2 {
+		return true
+	}
+	last, _ := lastWriter(w.ResponseWriter)
+	switch fmt.Sprintf("%T", last) {
+	case "*http.http2responseWriter",
+		"http.http2ResponseWriter",
+		"*http2.responseWriter":
+		return true
+	}
+	return false
+}
+
+func lastWriter(w http.ResponseWriter) (last http.ResponseWriter, returnedNil bool) {
+	for {
+		t, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return w, false
+		}
+		next := t.Unwrap()
+		if next == nil {
+			return w, true
+		}
+		w = next
+	}
+}
+
+func hiddenConnection(w http.ResponseWriter, action, wanted string) error {
+	last, returnedNil := lastWriter(w)
+	if _, sealed := last.(*sealedWriter); sealed {
+		return fmt.Errorf("%w: can't %s, because the response started before the error handler ran%s", http.ErrNotSupported, action, startedAdvice)
+	}
+	if returnedNil {
+		return fmt.Errorf("%w: can't %s, because Unwrap on %T returned nil; make it return the writer it wraps, or leave middleware that uses that type off this route", http.ErrNotSupported, action, last)
+	}
+	if name := fmt.Sprintf("%T", last); name == "*httptest.ResponseRecorder" {
+		return fmt.Errorf("%w: can't %s, because %s has no connection; in a test, use httptest.NewServer; otherwise, leave middleware that uses a recorder off this route", http.ErrNotSupported, action, name)
+	}
+	return fmt.Errorf("%w: can't %s, because %T isn't an %s and has no Unwrap() http.ResponseWriter; add Unwrap if the type is yours, or leave middleware that uses it off this route", http.ErrNotSupported, action, last, wanted)
+}
+
+func bareRefusal(err error) bool {
+	return errors.Is(err, http.ErrNotSupported) && err.Error() == http.ErrNotSupported.Error()
+}
+
+func explainRefusal(action, method string, writer any, err error) error {
+	if !bareRefusal(err) {
+		return err
+	}
+	return fmt.Errorf("%w: can't %s, because %s on %T refused; check that method and the writer it wraps, or leave middleware that uses that type off this route", err, action, method, writer)
 }
 
 func hijackTarget(w http.ResponseWriter) http.Hijacker {
@@ -1212,6 +1517,8 @@ const (
 	nilApp    = "nil app; create one with frank.New and check its error"
 	zeroApp   = "zero-value app; create one with frank.New"
 	zeroGroup = "zero-value group; create one with App.Group and check its error"
+
+	middlewareAdvice = "; pass a func(http.Handler) http.Handler, or leave it out"
 )
 
 func frozen(declared string) error {
@@ -1230,41 +1537,80 @@ func conflictMessage(key string, registered []Route) string {
 			if !strings.HasPrefix(key, route.Method+" ") {
 				overlap = "a GET route also answers HEAD,"
 			}
-			return fmt.Sprintf("route %q conflicts with route %q%s; %s and neither is more specific", key, other, at(route.Source), overlap)
+			return fmt.Sprintf("route %s conflicts with route %s%s; %s and neither is more specific; change one of the patterns so that no path matches both", shown(key), shown(other), at(route.Source), overlap)
 		}
 	}
-	return fmt.Sprintf("route %q could not be registered; check that its middleware returns a handler", key)
+	return fmt.Sprintf("route %s could not be registered; check that its middleware returns a handler", shown(key))
+}
+
+func prefixMessage(prefix string) string {
+	text := "group prefix " + shown(prefix)
+	clean := path.Clean("/" + prefix)
+	space, spaced := firstSpace(prefix)
+	switch {
+	case spaced:
+		return text + spaceProblem(prefix, space)
+	case strings.ContainsAny(prefix, "{}"):
+		return text + " must not have a wildcard; put it in the patterns of the group's routes"
+	case strings.ContainsAny(prefix, "?#"):
+		return text + " must be a path without a query or a fragment"
+	case clean == "/":
+		return text + " must be a path such as \"/api\"; for routes at the root, use App.Get with RouteMiddleware"
+	case escapePercent(clean) != clean:
+		return text + percentProblem(escapePercent(clean))
+	default:
+		return text + " must be a clean path that begins with a slash and doesn't end with one, such as " + shown(clean)
+	}
+}
+
+func spaceProblem(text string, space rune) string {
+	advice := ""
+	if escapePercent(text) != text {
+		advice = "; write a percent sign as %25"
+	}
+	if !strings.HasPrefix(text, "/") {
+		return " must be only a path that begins with a slash, without a method or white space" + advice
+	}
+	return fmt.Sprintf(" has white space, %U; remove it, or write a space as %%20", space) + advice
+}
+
+func percentProblem(corrected string) string {
+	return " has a percent sign without two hex digits after it; write a percent sign as %25, such as " + shown(corrected)
 }
 
 func patternMessage(pattern, prefix string) string {
 	if i := strings.IndexAny(pattern, " \t"); i > 0 {
-		method, rest := pattern[:i], strings.TrimLeft(pattern[i:], " \t")
-		if validMethod(method) && strings.HasPrefix(rest, "/") {
+		embedded, rest := pattern[:i], strings.TrimLeft(pattern[i:], " \t")
+		if validMethod(embedded) && strings.HasPrefix(rest, "/") {
 			if _, spaced := firstSpace(rest); spaced || !patternValid(prefix+rest) {
-				return fmt.Sprintf("pattern %q must not include a method, and %s", pattern, patternMessage(rest, prefix))
+				return fmt.Sprintf("pattern %s must not include a method, and %s", shown(pattern), patternMessage(rest, prefix))
 			}
-			return fmt.Sprintf("pattern %q must not include a method; pass only the path to a method such as Get, or use Handle(%q, %q, handler)", pattern, method, rest)
+			return fmt.Sprintf("pattern %s must not include a method; pass only the path to a method such as Get, or use Handle(%s, %s, handler)", shown(pattern), shown(embedded), shown(rest))
 		}
 	}
 	effective := prefix + pattern
 	if space, found := firstSpace(effective); found {
-		return fmt.Sprintf("pattern %q must be a path-only ServeMux pattern without white space, but has %U", pattern, space)
+		return "pattern " + shown(pattern) + spaceProblem(pattern, space)
 	}
-	clean := path.Clean(effective)
-	if strings.HasSuffix(effective, "/") && clean != "/" {
+	clean := path.Clean(pattern)
+	if strings.HasSuffix(pattern, "/") && clean != "/" {
 		clean += "/"
 	}
 	switch {
 	case !strings.HasPrefix(pattern, "/") && prefix != "":
-		return fmt.Sprintf("pattern %q in group %q must begin with a slash", pattern, prefix)
+		return fmt.Sprintf("pattern %s in group %s must begin with a slash", shown(pattern), shown(prefix))
 	case !strings.HasPrefix(pattern, "/"):
-		return fmt.Sprintf("pattern %q must begin with a slash", pattern)
+		return fmt.Sprintf("pattern %s must begin with a slash", shown(pattern))
 	case strings.ContainsAny(effective, "?#"):
-		return fmt.Sprintf("pattern %q must be a path without a query or a fragment", effective)
-	case clean != effective:
-		return fmt.Sprintf("pattern %q can never match, because requests use the clean path %q", effective, clean)
+		return fmt.Sprintf("pattern %s must be a path without a query or a fragment", shown(effective))
+	case clean != pattern && patternValid(prefix+clean) && prefix != "":
+		return fmt.Sprintf("pattern %s in group %s must be a clean path, such as %s", shown(pattern), shown(prefix), shown(clean))
+	case clean != pattern && patternValid(clean):
+		return fmt.Sprintf("pattern %s must be a clean path, such as %s", shown(pattern), shown(clean))
+	case escapePercent(clean) != clean && patternValid(prefix+escapePercent(clean)):
+		return "pattern " + shown(pattern) + percentProblem(escapePercent(clean))
 	default:
-		return fmt.Sprintf("pattern %q has a malformed wildcard; use a whole segment such as {id}, or {path...} or {$} at the end, and name each one with a different Go identifier", effective)
+		return fmt.Sprintf("pattern %s has a malformed wildcard; use a whole segment such as {id}, or {path...} or {$} at the end, and name each one with a different Go identifier", shown(effective))
 	}
 }
 
@@ -1274,17 +1620,17 @@ const (
 	minContainedLength = 3
 	maxAddedLength     = 2
 	maxListedKeys      = 5
+	maxListedNames     = 10
 )
 
 var plainName = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,100}$`)
 
 func unknownNameMessage(name string, routes []Route) string {
 	if name == "" {
-		return "a route name is required"
+		return "a route name is required" + declaredNames(routes)
 	}
-	const advice = "; use a name declared with frank.Name, including any group prefix"
 	if !plainName.MatchString(name) {
-		return "no route has that name" + advice
+		return "no route has that name" + declaredNames(routes)
 	}
 	var similar, prefixed, partial []string
 	for _, route := range routes {
@@ -1300,16 +1646,33 @@ func unknownNameMessage(name string, routes []Route) string {
 	}
 	unknown := fmt.Sprintf("no route is named %q", name)
 	if len(prefixed) > maxSuggestions {
-		return fmt.Sprintf("%s; %d route names end in %q, such as %q; use the full name, including any group prefix", unknown, len(prefixed), "."+name, slices.Min(prefixed))
+		return fmt.Sprintf("%s; %d route names end in %q, such as %s; use the full name, including any group prefix", unknown, len(prefixed), "."+name, shown(slices.Min(prefixed)))
 	}
 	if len(similar) == 0 {
 		similar = partial
 	}
 	if len(similar) == 0 || len(similar) > maxSuggestions {
-		return unknown + advice
+		return unknown + declaredNames(routes)
 	}
 	slices.Sort(similar)
 	return fmt.Sprintf("%s; did you mean %s?", unknown, quoted(similar, " or "))
+}
+
+func declaredNames(routes []Route) string {
+	var names []string
+	for _, route := range routes {
+		if route.Name != "" {
+			names = append(names, route.Name)
+		}
+	}
+	switch {
+	case len(names) == 0:
+		return "; no route has a name, so declare one with frank.Name"
+	case len(names) > maxListedNames:
+		return "; App.Routes lists the declared names, including any group prefix"
+	}
+	slices.Sort(names)
+	return "; the declared names are " + quoted(names, ", ")
 }
 
 func similarByPart(name, declared string) bool {
@@ -1326,7 +1689,7 @@ func similarByPart(name, declared string) bool {
 
 func mismatchMessage(route Route, values map[string]string) string {
 	wildcards := map[string]bool{}
-	var missing, empty, invalid, elsewhere, unexpected []string
+	var missing, broken, unexpected []string
 	for i, segment := range strings.Split(route.Pattern, "/") {
 		if !strings.HasPrefix(segment, "{") || segment == "{$}" {
 			continue
@@ -1337,11 +1700,11 @@ func mismatchMessage(route Route, values map[string]string) string {
 		case !ok:
 			missing = append(missing, key)
 		case value == "" && !catchAll:
-			empty = append(empty, key)
+			broken = append(broken, shown(key)+" must not be empty")
 		case !utf8.ValidString(value):
-			invalid = append(invalid, key)
+			broken = append(broken, shown(key)+" must be valid UTF-8")
 		case leadsElsewhere(value, catchAll, i == 1):
-			elsewhere = append(elsewhere, key)
+			broken = append(broken, shown(key)+" must not "+elsewhereRule(catchAll, i == 1))
 		}
 	}
 	unexpectedCount := 0
@@ -1355,20 +1718,15 @@ func mismatchMessage(route Route, values map[string]string) string {
 		}
 	}
 	var problems []string
-	add := func(label string, keys []string) {
-		if len(keys) > 0 {
-			slices.Sort(keys)
-			problems = append(problems, label+" "+quoted(keys, ", "))
-		}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		problems = append(problems, "missing "+quoted(missing, ", "))
 	}
-	add("missing", missing)
 	if unexpectedCount > 0 {
 		problems = append(problems, unexpectedKeys(unexpected, unexpectedCount))
 	}
-	add("empty", empty)
-	add("not valid UTF-8", invalid)
-	add("would link to another page", elsewhere)
-	return fmt.Sprintf("values for route %q must match the wildcards in %q: %s", route.Name, route.Pattern, strings.Join(problems, "; "))
+	problems = append(problems, broken...)
+	return fmt.Sprintf("values for route %s must match the wildcards in %s: %s", shown(route.Name), shown(route.Pattern), strings.Join(problems, "; "))
 }
 
 func leadsElsewhere(value string, catchAll, leading bool) bool {
@@ -1379,6 +1737,17 @@ func leadsElsewhere(value string, catchAll, leading bool) bool {
 		return true
 	}
 	return slices.ContainsFunc(strings.Split(value, "/"), func(segment string) bool { return segment == "." || segment == ".." })
+}
+
+func elsewhereRule(catchAll, leading bool) string {
+	switch {
+	case !catchAll:
+		return `be ".", ".." or "/", which link to another page`
+	case leading:
+		return `start with "/" or have a "." or ".." segment, which link to another page`
+	default:
+		return `have a "." or ".." segment, which links to another page`
+	}
 }
 
 func unexpectedKeys(plain []string, count int) string {
@@ -1397,10 +1766,19 @@ func unexpectedKeys(plain []string, count int) string {
 	return text
 }
 
+const maxShownLength = 200
+
+func shown(text string) string {
+	if length := utf8.RuneCountInString(text); length > maxShownLength {
+		return fmt.Sprintf("%.*q... (%d characters)", maxShownLength, text, length)
+	}
+	return strconv.Quote(text)
+}
+
 func quoted(values []string, separator string) string {
 	quotes := make([]string, len(values))
 	for i, value := range values {
-		quotes[i] = fmt.Sprintf("%q", value)
+		quotes[i] = shown(value)
 	}
 	return strings.Join(quotes, separator)
 }

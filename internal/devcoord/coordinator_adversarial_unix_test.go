@@ -117,10 +117,10 @@ func serveCustody(handler http.Handler) { listener, adopted, err := devlistener.
 
 func fixtureOptions(root string, port int) Options {
 	return Options{
-		Root:                root,
-		Config:              devconfig.Config{ServerPackage: "./server", ServerOrigin: "http://127.0.0.1:" + strconv.Itoa(port), ServerPort: port},
-		Random:              bytes.NewReader(make([]byte, 48)),
-		verifyBuiltIdentity: func(_ context.Context, path string) *Error { return firstLaunch(root, path) },
+		Root:           root,
+		Config:         devconfig.Config{ServerPackage: "./server", ServerOrigin: "http://127.0.0.1:" + strconv.Itoa(port), ServerPort: port},
+		Random:         bytes.NewReader(make([]byte, 48)),
+		VerifyIdentity: func(_ context.Context, path string) *Error { return firstLaunch(root, path) },
 	}
 }
 
@@ -179,7 +179,7 @@ func outputFiles(t *testing.T) (*os.File, *os.File) {
 
 func TestIdentityGatePrecedesListenerTransferAndServerStart(t *testing.T) {
 	t.Parallel()
-	for _, code := range []Code{codeVersionUnavailable, codeVersionMismatch} {
+	for _, code := range []Code{"version_unavailable", "version_mismatch"} {
 		t.Run(string(code), func(t *testing.T) {
 			t.Parallel()
 			root := helperProject(t, "package main\nfunc main() {}\n")
@@ -187,8 +187,8 @@ func TestIdentityGatePrecedesListenerTransferAndServerStart(t *testing.T) {
 			vitePort := freePort(t)
 			o := fixtureOptions(root, port)
 			o.Config.Vite = &devconfig.Vite{Directory: root, Origin: "http://127.0.0.1:" + strconv.Itoa(vitePort), Port: vitePort}
-			o.verifyBuiltIdentity = func(context.Context, string) *Error {
-				if code == codeVersionUnavailable {
+			o.VerifyIdentity = func(context.Context, string) *Error {
+				if code == "version_unavailable" {
 					return failure(code, "Frank CLI and project module identities could not be verified", errors.New("/private/secret"))
 				}
 				return failure(code, "Frank CLI and project module identities differ", nil)
@@ -213,13 +213,13 @@ func TestIdentityFailureRemainsPrimaryWhenListenerCleanupFails(t *testing.T) {
 	t.Parallel()
 	root := helperProject(t, "package main\nfunc main() {}\n")
 	o := fixtureOptions(root, freePort(t))
-	o.verifyBuiltIdentity = func(context.Context, string) *Error {
-		return failure(codeVersionMismatch, "Frank CLI and project module identities differ", nil)
+	o.VerifyIdentity = func(context.Context, string) *Error {
+		return failure("version_mismatch", "Frank CLI and project module identities differ", nil)
 	}
 	o.Stdout, o.Stderr = outputFiles(t)
 	o.closeAuthoritative = func(*net.TCPListener) error { return errors.New("private listener cleanup cause") }
 	err := Run(context.Background(), o)
-	if err == nil || err.Code != codeVersionMismatch || err.CleanupMessage != "development process cleanup failed" || !strings.Contains(err.Cause.Error(), "private listener cleanup cause") {
+	if err == nil || err.Code != "version_mismatch" || err.CleanupMessage != cleanupFailed || !strings.Contains(err.Cause.Error(), "private listener cleanup cause") {
 		t.Fatalf("error=%#v", err)
 	}
 }
@@ -230,9 +230,9 @@ func TestBuildFailurePrecedesIdentityVerification(t *testing.T) {
 	o := fixtureOptions(root, freePort(t))
 	o.Stdout, o.Stderr = outputFiles(t)
 	identityReads := 0
-	o.verifyBuiltIdentity = func(context.Context, string) *Error {
+	o.VerifyIdentity = func(context.Context, string) *Error {
 		identityReads++
-		return failure(codeVersionUnavailable, "must not run", nil)
+		return failure("version_unavailable", "must not run", nil)
 	}
 	err := Run(context.Background(), o)
 	if err == nil || err.Code != codeBuildFailed || identityReads != 0 {

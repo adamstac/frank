@@ -281,7 +281,10 @@ func TestRunNamesWhatIsNotReady(t *testing.T) {
 			missing := replace.Replace(test.missing)
 			message := missing + " did not become ready within 1 minute"
 			if !test.serverUp {
-				message += "; if the server isn't just slow, check that it serves on the listener from devlistener.Adopt and answers /_frank/dev/ready"
+				message += "; if the server isn't just slow, it must serve on the listener from devlistener.Adopt and answer /_frank/dev/ready, as in https://frankgo.dev/docs/development"
+			}
+			if test.vite {
+				message += "; if Vite isn't just slow, check in its config that server.https is off, that server.proxy doesn't cover every path, and that no plugin holds it up"
 			}
 			assertOutcome(t, Run(context.Background(), f.Options), codeStartupTimeout, message)
 			output, err := os.ReadFile(f.Stderr.Name())
@@ -680,7 +683,7 @@ wait
 	}
 	err := waitRunResult(t, s.done, "killed go")
 	waitProcessTerminated(t, compiler)
-	assertOutcome(t, err, codeBuildFailed, "server build failed, because go was stopped by a signal: killed")
+	assertOutcome(t, err, codeBuildFailed, "server build failed, because go was stopped by a signal: killed; start frank dev again")
 	if err.CleanupMessage != "" {
 		t.Errorf("cleanup: %v", err.Cause)
 	}
@@ -693,7 +696,7 @@ func TestRunPrintsACompileErrorInFull(t *testing.T) {
 	root := helperProject(t, "package main\nfunc main() { missingOne(); missingTwo() }\n")
 	o := fixtureOptions(root, freePort(t))
 	o.Stdout, o.Stderr = outputFiles(t)
-	assertOutcome(t, Run(context.Background(), o), codeBuildFailed, "server build failed")
+	assertOutcome(t, Run(context.Background(), o), codeBuildFailed, "server build failed; fix the errors that go printed, then start frank dev again")
 	output, err := os.ReadFile(o.Stderr.Name())
 	if err != nil {
 		t.Fatal(err)

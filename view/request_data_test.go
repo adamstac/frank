@@ -60,7 +60,7 @@ func TestUnknownTemplateRepeatsOnlyShortPlainNames(t *testing.T) {
 			t.Errorf("Render(%.40q)\ngot  %.300s\nwant %.300s", name, got.Message, want)
 		}
 	}
-	const none = "the template name is not defined; no templates are defined"
+	const none = "the template name is not defined; no templates are defined; parse them before view.New"
 	if got := renderError(t, template.New(""), 200, "a b", nil); got.Message != none {
 		t.Errorf("got  %s\nwant %s", got.Message, none)
 	}

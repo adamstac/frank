@@ -82,8 +82,9 @@ func TestNonHelpInvocationsStayUsageErrors(t *testing.T) {
 }
 
 func TestUnknownCommandPointsToHelp(t *testing.T) {
+	enterProject(t, toolGoMod)
 	var stdout, stderr bytes.Buffer
-	if exit := run(context.Background(), nil, &stdout, &stderr, offlineDependencies(t)); exit != 2 || !strings.Contains(stderr.String(), "run frank help") {
+	if exit := run(context.Background(), nil, &stdout, &stderr, offlineDependencies(t)); exit != 2 || !strings.Contains(stderr.String(), `; run "go tool frank help"`) {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
 }

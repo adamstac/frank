@@ -4,37 +4,41 @@ package devlistener
 
 import (
 	"fmt"
-	"net"
 	"syscall"
 )
 
-func inspectSocket(listener *net.TCPListener) error {
-	raw, err := listener.SyscallConn()
+func requireSocket(fd int) error {
+	var status syscall.Stat_t
+	if err := syscall.Fstat(fd, &status); err != nil {
+		return fmt.Errorf("inspect descriptor: %w", err)
+	}
+	if status.Mode&syscall.S_IFMT != syscall.S_IFSOCK {
+		return fmt.Errorf("inspect descriptor: expected a socket")
+	}
+	return nil
+}
+
+func closeSocket(fd int) error {
+	if requireSocket(fd) != nil {
+		return nil
+	}
+	return syscall.Close(fd)
+}
+
+func inspectKind(fd int) error {
+	addr, err := syscall.Getsockname(fd)
 	if err != nil {
-		return fmt.Errorf("access socket: %w", err)
+		return fmt.Errorf("inspect socket family: %w", err)
 	}
-	var inspectErr error
-	if err := raw.Control(func(fd uintptr) {
-		addr, err := syscall.Getsockname(int(fd))
-		if err != nil {
-			inspectErr = fmt.Errorf("inspect socket family: %w", err)
-			return
-		}
-		if _, ok := addr.(*syscall.SockaddrInet4); !ok {
-			inspectErr = fmt.Errorf("inspect socket family: expected AF_INET")
-			return
-		}
-		typ, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_TYPE)
-		if err != nil {
-			inspectErr = fmt.Errorf("inspect socket type: %w", err)
-		} else if typ != syscall.SOCK_STREAM {
-			inspectErr = fmt.Errorf("inspect socket type: expected SOCK_STREAM")
-		}
-	}); err != nil {
-		return fmt.Errorf("control socket: %w", err)
+	if _, ok := addr.(*syscall.SockaddrInet4); !ok {
+		return fmt.Errorf("inspect socket family: expected AF_INET")
 	}
-	if inspectErr != nil {
-		return inspectErr
+	typ, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
+	if err != nil {
+		return fmt.Errorf("inspect socket type: %w", err)
 	}
-	return inspectListening(listener)
+	if typ != syscall.SOCK_STREAM {
+		return fmt.Errorf("inspect socket type: expected SOCK_STREAM")
+	}
+	return nil
 }

@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"frankgo.dev/frank/internal/buildidentity"
 	"frankgo.dev/frank/internal/devconfig"
 )
 
@@ -48,8 +47,6 @@ const (
 	codeStartupTimeout      Code = "startup_timeout"
 	codeStreamFailed        Code = "stream_failed"
 	codeCleanupFailed       Code = "cleanup_failed"
-	codeVersionUnavailable  Code = "version_unavailable"
-	codeVersionMismatch     Code = "version_mismatch"
 )
 
 type childKind string
@@ -72,6 +69,8 @@ type Error struct {
 	Code Code
 	// Message is the safe primary diagnostic.
 	Message string
+	// Hint holds whole lines that are safe to print after Message, or nothing.
+	Hint string
 	// Cause retains the internal wrapped cause and is not terminal-safe.
 	Cause error
 	// Exit is the command exit status.
@@ -81,8 +80,18 @@ type Error struct {
 	CleanupMessage string
 }
 
-func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
-func (e *Error) Unwrap() error { return e.Cause }
+func (e *Error) Error() string {
+	if e == nil {
+		return "nil *devcoord.Error returned as an error; return a plain nil instead"
+	}
+	return string(e.Code) + ": " + e.Message
+}
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
 
 // Options supplies validated development configuration and coordinator I/O.
 type Options struct {
@@ -90,6 +99,9 @@ type Options struct {
 	Config         devconfig.Config
 	Stdout, Stderr *os.File
 	Random         io.Reader
+	// VerifyIdentity is required. It checks the Frank version of the built
+	// server before the server runs.
+	VerifyIdentity func(ctx context.Context, binary string) *Error
 
 	afterPreflight       func()
 	afterChildrenStarted func()
@@ -112,7 +124,6 @@ type Options struct {
 	afterServerStart     func()
 	beforeViteStart      func(<-chan event)
 	probeDial            func(context.Context, string, string) (net.Conn, error)
-	verifyBuiltIdentity  func(context.Context, string) *Error
 	signalGroup          func(int, bool) error
 
 	viteCommand func(port int, base string) (string, []string)
@@ -122,7 +133,7 @@ type Options struct {
 // lifecycle until cancellation or a terminal child outcome.
 func Run(parent context.Context, o Options) (result *Error) {
 	if !platformSupported() {
-		return failure(codeUnsupportedPlatform, "development coordination is unsupported on this platform", nil)
+		return failure(codeUnsupportedPlatform, "frank dev works only on macOS and Linux; run your application without it here", nil)
 	}
 	if o.Random == nil {
 		o.Random = rand.Reader
@@ -145,9 +156,6 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if o.now == nil {
 		o.now = time.Now
 	}
-	if o.verifyBuiltIdentity == nil {
-		o.verifyBuiltIdentity = verifyIdentity
-	}
 	if o.signalGroup == nil {
 		o.signalGroup = signalGroup
 	}
@@ -157,7 +165,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: o.Config.ServerPort})
 	if err != nil {
-		return listenFailure(addresses[0], err)
+		return listenFailure("dev.server_origin", addresses[0], err)
 	}
 	listenerOpen := true
 	defer func() {
@@ -171,10 +179,10 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if o.Config.Vite != nil {
 		l, err := net.Listen("tcp4", addresses[1])
 		if err != nil {
-			return listenFailure(addresses[1], err)
+			return listenFailure("dev.vite.origin", addresses[1], err)
 		}
 		if err := l.Close(); err != nil {
-			return failure(codeCleanupFailed, "cannot close Vite preflight listener", err)
+			return failure(codeCleanupFailed, "cannot close Vite preflight listener"+systemFault, err)
 		}
 	}
 	if o.afterPreflight != nil {
@@ -182,11 +190,11 @@ func Run(parent context.Context, o Options) (result *Error) {
 	}
 	token, err := randomText(o.Random, 32)
 	if err != nil {
-		return failure(codeRandomFailed, "cannot create launch identity", err)
+		return failure(codeRandomFailed, "cannot create launch identity"+systemFault, err)
 	}
 	baseID, err := randomText(o.Random, 16)
 	if err != nil {
-		return failure(codeRandomFailed, "cannot create launch identity", err)
+		return failure(codeRandomFailed, "cannot create launch identity"+systemFault, err)
 	}
 	base := "/_frank/dev/" + baseID + "/"
 	viteURL := ""
@@ -197,7 +205,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	viteEnv := withoutEnv(env, "FRANK_DEV_LISTENER_FD")
 	temp, err := outsideTemp(o.Root, o.temporaryFolders)
 	if err != nil {
-		return failure(codeBuildFailed, "cannot create private build directory: "+directoryReason(err), err)
+		return failure(codeBuildFailed, "cannot create private build directory: "+directoryReason(err)+"; set TMPDIR to a folder outside the project that you can write to", err)
 	}
 	if o.tempCreated != nil {
 		o.tempCreated(temp)
@@ -205,11 +213,11 @@ func Run(parent context.Context, o Options) (result *Error) {
 	removeTemp := true
 	defer func() {
 		if !removeTemp {
-			reportDirectory(&result, fmt.Sprintf("private build directory %q was kept, because a process that uses it may still run", temp), errors.New("a child was not confirmed ended"))
+			reportDirectory(&result, fmt.Sprintf("private build directory %q was kept, because a process that uses it may still run; remove it once that has ended", temp), errors.New("a child was not confirmed ended"))
 			return
 		}
 		if err := o.removeAll(temp); err != nil {
-			reportDirectory(&result, fmt.Sprintf("cannot remove private build directory %q: %s", temp, systemReason(err)), err)
+			reportDirectory(&result, fmt.Sprintf("cannot remove private build directory %q: %s; remove it yourself", temp, systemReason(err)), err)
 		}
 	}()
 	lines, ended := make(chan ownLine, 3), make(chan struct{})
@@ -224,7 +232,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if programErr := checkProgram(binary, o.Config.ServerPackage); programErr != nil {
 		return programErr
 	}
-	if identityErr := o.verifyBuiltIdentity(parent, binary); identityErr != nil {
+	if identityErr := o.VerifyIdentity(parent, binary); identityErr != nil {
 		if parent.Err() != nil {
 			return failure(codeStartFailed, "development startup was cancelled", errors.Join(parent.Err(), identityErr))
 		}
@@ -234,7 +242,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	children := []*child{}
 	transfer, err := listener.File()
 	if err != nil {
-		return failure(codeStartFailed, "server listener could not be transferred: "+systemReason(err), err)
+		return failure(codeStartFailed, "server listener could not be transferred: "+systemReason(err)+systemFault, err)
 	}
 	if o.beforeServerStart != nil {
 		o.beforeServerStart(binary, listener)
@@ -259,7 +267,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 			result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
 			joinCleanup(&result, fmt.Errorf("close server listener transfer: %w", closeErr))
 		} else {
-			result = failure(codeCleanupFailed, "server listener transfer could not be closed", closeErr)
+			result = failure(codeCleanupFailed, "server listener transfer could not be closed"+systemFault, closeErr)
 		}
 		removeTemp = cleanup([]*child{server}, events, &result, o)
 		return result
@@ -319,7 +327,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 		}
 		children = append(children, vite)
 		if closeErr != nil {
-			result = failure(codeCleanupFailed, "Vite's output pipe could not be closed", closeErr)
+			result = failure(codeCleanupFailed, "Vite's output pipe could not be closed"+systemFault, closeErr)
 			removeTemp = cleanup(children, events, &result, o)
 			return result
 		}
@@ -362,11 +370,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 			} else if parent.Err() != nil {
 				result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
 			} else {
-				message := unready(o.Config, serverReady, viteReady) + " did not become ready within 1 minute"
-				if !serverReady {
-					message += "; if the server isn't just slow, check that it serves on the listener from devlistener.Adopt and answers /_frank/dev/ready"
-				}
-				result = failure(codeStartupTimeout, message, readyCtx.Err())
+				result = failure(codeStartupTimeout, timeoutMessage(o.Config, serverReady, viteReady), readyCtx.Err())
 			}
 			removeTemp = cleanup(children, events, &result, o)
 			return result
@@ -388,9 +392,9 @@ func Run(parent context.Context, o Options) (result *Error) {
 				} else if parent.Err() != nil {
 					result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
 				} else if !o.now().Before(startupDeadline) {
-					result = failure(codeStartupTimeout, "startup took longer than 1 minute", context.DeadlineExceeded)
+					result = failure(codeStartupTimeout, "startup took longer than 1 minute; start frank dev again", context.DeadlineExceeded)
 				} else if closeErr != nil {
-					result = failure(codeCleanupFailed, "authoritative server listener could not be closed", closeErr)
+					result = failure(codeCleanupFailed, "authoritative server listener could not be closed"+systemFault, closeErr)
 				}
 				if result != nil {
 					if closeErr != nil && result.Code != codeCleanupFailed {
@@ -416,7 +420,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 		return result
 	}
 	if !o.now().Before(startupDeadline) {
-		result = failure(codeStartupTimeout, "startup took longer than 1 minute", context.DeadlineExceeded)
+		result = failure(codeStartupTimeout, "startup took longer than 1 minute; start frank dev again", context.DeadlineExceeded)
 		removeTemp = cleanup(children, events, &result, o)
 		return result
 	}
@@ -441,23 +445,6 @@ func Run(parent context.Context, o Options) (result *Error) {
 	}
 	removeTemp = cleanup(children, events, &result, o)
 	return result
-}
-
-func verifyIdentity(ctx context.Context, path string) *Error {
-	cliIdentity, _, cliErr := buildidentity.Running()
-	targetIdentity, targetErr := buildidentity.ReadFile(ctx, path)
-	return identityFailure(cliIdentity, cliErr, targetIdentity, targetErr)
-}
-
-func identityFailure(cliIdentity buildidentity.Identity, cliErr error, targetIdentity buildidentity.Identity, targetErr error) *Error {
-	identityErr := buildidentity.Verify(cliIdentity, cliErr, targetIdentity, targetErr)
-	if errors.Is(identityErr, buildidentity.ErrUnavailable) {
-		return failure(codeVersionUnavailable, "Frank CLI and project module identities could not be verified", errors.Join(cliErr, targetErr))
-	}
-	if errors.Is(identityErr, buildidentity.ErrMismatch) {
-		return failure(codeVersionMismatch, "Frank CLI and project module identities differ; use the project-pinned go tool frank", nil)
-	}
-	return nil
 }
 
 var errOnlyInside = errors.New("no temporary directory outside project root")
@@ -722,10 +709,10 @@ graceLoop:
 }
 func joinCleanup(primary **Error, err error) {
 	if *primary == nil {
-		*primary = failure(codeCleanupFailed, "development process cleanup failed", err)
+		*primary = failure(codeCleanupFailed, cleanupFailed, err)
 	} else {
 		(*primary).Cause = errors.Join((*primary).Cause, err)
-		(*primary).CleanupMessage = "development process cleanup failed"
+		(*primary).CleanupMessage = cleanupFailed
 	}
 }
 
@@ -748,7 +735,7 @@ func eventError(ev event) *Error {
 	if errors.As(ev.err, &ee) && ee.ExitCode() > 0 {
 		exit = ee.ExitCode()
 	}
-	return &Error{Code: code, Message: string(ev.child.name) + " exited", Cause: ev.err, Exit: exit}
+	return &Error{Code: code, Message: string(ev.child.name) + " exited (" + ending(ev.err) + "); fix what its output reports, if anything, then start frank dev again", Cause: ev.err, Exit: exit}
 }
 func failure(code Code, message string, cause error) *Error {
 	return &Error{Code: code, Message: message, Cause: cause, Exit: 1}

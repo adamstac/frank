@@ -34,7 +34,7 @@ func timeoutError(stage stage, interrupted bool, cause error) *cliError {
 }
 
 func contextError(err error) *cliError {
-	message := fmt.Sprintf("the command took longer than %d seconds", int(commandTimeout.Seconds()))
+	message := fmt.Sprintf("the command took longer than %d seconds; try again", int(commandTimeout.Seconds()))
 	if errors.Is(err, context.Canceled) {
 		message = "the command was interrupted"
 	}

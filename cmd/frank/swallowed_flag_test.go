@@ -3,7 +3,7 @@ package main
 import "testing"
 
 func TestFlagThatSwallowsAFlagWithAValue(t *testing.T) {
-	const want = "frank: usage: --project-root needs a value, but \"--entrypoint\" follows it\n"
+	const want = "frank: usage: --project-root needs a value, but \"--entrypoint\" follows it; pass the project's directory, such as ., or leave the flag out\n"
 	for _, args := range [][]string{
 		{"routes", "--project-root", "--entrypoint=./cmd/good"},
 		{"inspect", "--project-root", "--entrypoint=./cmd/good", "--format=json"},
@@ -14,7 +14,7 @@ func TestFlagThatSwallowsAFlagWithAValue(t *testing.T) {
 }
 
 func TestSwallowedFlagWithOneDash(t *testing.T) {
-	const want = "frank: usage: --project-root needs a value, but \"--entrypoint\" follows it\n"
+	const want = "frank: usage: --project-root needs a value, but \"--entrypoint\" follows it; pass the project's directory, such as ., or leave the flag out\n"
 	for _, args := range [][]string{
 		{"routes", "-project-root", "-entrypoint", "./cmd/inspect"},
 		{"inspect", "-project-root", "-entrypoint=./cmd/inspect"},
@@ -35,10 +35,10 @@ func TestFormatThatSwallowsAFlag(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"routes", "--format", "--entrypoint=./cmd/inspect"}, `--format needs a value, but "--entrypoint" follows it`},
-		{[]string{"inspect", "-format", "-project-root=."}, `--format needs a value, but "--project-root" follows it`},
-		{[]string{"routes", "--format=--entrypoint"}, "--format has another flag as its value"},
-		{[]string{"routes", "--project-root=--entrypoint"}, "--project-root has another flag as its value"},
+		{[]string{"routes", "--format", "--entrypoint=./cmd/inspect"}, `--format needs a value, but "--entrypoint" follows it; pass one such as json, or leave the flag out`},
+		{[]string{"inspect", "-format", "-project-root=."}, `--format needs a value, but "--project-root" follows it; pass one such as json, or leave the flag out`},
+		{[]string{"routes", "--format=--entrypoint"}, "--format has another flag as its value; pass one such as json, or leave the flag out"},
+		{[]string{"routes", "--project-root=--entrypoint"}, "--project-root has another flag as its value; pass the project's directory, such as ., or leave the flag out"},
 		{[]string{"routes", "--project-root", ".", "--entrypoint", "./x", "--format", "--project-root"}, `unsupported format "--project-root"; routes accepts human or json`},
 	} {
 		checkFailure(t, tc.args, offlineDependencies(t), 2, "frank: usage: "+tc.want+"\n")
@@ -57,11 +57,11 @@ func TestSwallowedFlagIsReportedWhenAnotherIsRepeated(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"routes", "--entrypoint", "--project-root=/nodir", "--entrypoint=./cmd/inspect"}, `--entrypoint needs a value, but "--project-root" follows it`},
-		{[]string{"inspect", "--entrypoint", "--project-root", "--entrypoint", "./cmd/inspect"}, `--entrypoint needs a value, but "--project-root" follows it`},
-		{[]string{"routes", "--project-root", "--entrypoint=./x", "--project-root=."}, `--project-root needs a value, but "--entrypoint" follows it`},
-		{[]string{"routes", "--format", "--project-root=/nodir", "--format=json"}, `--format needs a value, but "--project-root" follows it`},
-		{[]string{"routes", "--format=--project-root", "--format=json", "--"}, "--format has another flag as its value"},
+		{[]string{"routes", "--entrypoint", "--project-root=/nodir", "--entrypoint=./cmd/inspect"}, `--entrypoint needs a value, but "--project-root" follows it; pass a package such as ./cmd/inspect, or leave the flag out`},
+		{[]string{"inspect", "--entrypoint", "--project-root", "--entrypoint", "./cmd/inspect"}, `--entrypoint needs a value, but "--project-root" follows it; pass a package such as ./cmd/inspect, or leave the flag out`},
+		{[]string{"routes", "--project-root", "--entrypoint=./x", "--project-root=."}, `--project-root needs a value, but "--entrypoint" follows it; pass the project's directory, such as ., or leave the flag out`},
+		{[]string{"routes", "--format", "--project-root=/nodir", "--format=json"}, `--format needs a value, but "--project-root" follows it; pass one such as json, or leave the flag out`},
+		{[]string{"routes", "--format=--project-root", "--format=json", "--"}, "--format has another flag as its value; pass one such as json, or leave the flag out"},
 	} {
 		checkFailure(t, tc.args, offlineDependencies(t), 2, "frank: usage: "+tc.want+"\n")
 	}

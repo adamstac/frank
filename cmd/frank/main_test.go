@@ -22,6 +22,16 @@ import (
 	"frankgo.dev/frank/internal/devcoord"
 )
 
+func TestNilErrorHasTextAndNoCause(t *testing.T) {
+	var missing *cliError
+	if got, want := missing.Error(), "nil *main.cliError returned as an error; return a plain nil instead"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
+	}
+	if err := errors.Unwrap(missing); err != nil {
+		t.Errorf("Unwrap() = %v", err)
+	}
+}
+
 func testDependencies(runner processRunner) dependencies {
 	identity := buildidentity.Identity{Path: "frankgo.dev/frank", Version: "v0"}
 	return dependencies{
@@ -32,6 +42,7 @@ func testDependencies(runner processRunner) dependencies {
 		},
 		readArtifactIdentity: func(context.Context, string) (buildidentity.Identity, error) { return identity, nil },
 		removeAll:            os.RemoveAll,
+		startedAs:            "frank",
 	}
 }
 
@@ -108,7 +119,7 @@ func TestInspectionIdentityCombinedDecision(t *testing.T) {
 				targetReads++
 				return test.target, test.targetErr
 			}
-			err := verifyArtifactIdentity(context.Background(), "artifact", runningIdentity, readArtifactIdentity)
+			err := verifyArtifactIdentity(context.Background(), "artifact", dependencies{runningIdentity: runningIdentity, readArtifactIdentity: readArtifactIdentity}, graphRequest{})
 			if cliReads != 1 || targetReads != 1 {
 				t.Fatalf("cli reads=%d target reads=%d", cliReads, targetReads)
 			}
@@ -152,8 +163,11 @@ func TestInspectionIdentityGatePreventsExecutionAndRedactsPaths(t *testing.T) {
 func TestInspectionIdentityCleanupFailureRetainsSoleOuterCode(t *testing.T) {
 	deps := testDependencies(nil)
 	deps.readArtifactIdentity = func(context.Context, string) (buildidentity.Identity, error) {
-		return buildidentity.Identity{Path: "frankgo.dev/frank", Version: "different"}, nil
+		return buildidentity.Identity{Path: "frankgo.dev/frank", Version: "different", Sum: "h1:a"}, nil
 	}
+	root := t.TempDir()
+	t.Chdir(root)
+	const want = "frank: version_mismatch: Frank CLI version v0 and project version different differ\n  run the project's own version instead:\n    go run frankgo.dev/frank/cmd/frank@different inspect --project-root . --entrypoint ./inspect\n"
 	var retainedTemps []string
 	deps.removeAll = func(path string) error {
 		retainedTemps = append(retainedTemps, path)
@@ -169,18 +183,18 @@ func TestInspectionIdentityCleanupFailureRetainsSoleOuterCode(t *testing.T) {
 	deps.process = func(context.Context, string, []string, string) (processResult, error) {
 		return processResult{}, nil
 	}
-	_, err := loadGraph(context.Background(), deps, t.TempDir(), "./inspect")
+	_, err := loadGraph(context.Background(), deps, graphRequest{command: commandInspect, root: root, shownRoot: ".", entrypoint: "./inspect"})
 	if err == nil || err.code != codeVersionMismatch || err.exit != exitFailure || err.cleanupMessage != "" || !strings.Contains(err.cause.Error(), "private cleanup cause") {
 		t.Fatalf("error=%#v", err)
 	}
 	var stderr bytes.Buffer
-	if exit := report(&stderr, err); exit != 1 || stderr.String() != "frank: version_mismatch: Frank CLI version v0 and project version different differ; run go get -tool frankgo.dev/frank/cmd/frank@different, then go tool frank\n" {
+	if exit := report(&stderr, err); exit != 1 || stderr.String() != want {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
 	var stdout bytes.Buffer
 	stderr.Reset()
-	exit := run(context.Background(), []string{"inspect", "--project-root", t.TempDir(), "--entrypoint", "./inspect"}, &stdout, &stderr, deps)
-	if exit != 1 || stdout.Len() != 0 || stderr.String() != "frank: version_mismatch: Frank CLI version v0 and project version different differ; run go get -tool frankgo.dev/frank/cmd/frank@different, then go tool frank\n" {
+	exit := run(context.Background(), []string{"inspect", "--project-root", ".", "--entrypoint", "./inspect"}, &stdout, &stderr, deps)
+	if exit != 1 || stdout.Len() != 0 || stderr.String() != want {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
 }
@@ -343,7 +357,7 @@ func main(){ b,err:=inspection.Canonical(context.Background(),inspection.Envelop
 	if err == nil || result.exit != 1 || !bytes.Contains(result.stderr, []byte("inspect/main.go:4:9: undefined: missingInspectionSymbol")) {
 		t.Fatalf("expected seeded compiler error, exit=%d err=%v", result.exit, err)
 	}
-	check("broken", 1, "frank: build_failed: inspection adapter build failed\n  --> inspect/main.go:4:9: undefined identifier\n  run \"go build ./inspect\" in the project root to see the full build error\n")
+	check("broken", 1, "frank: build_failed: inspection adapter build failed\n  --> inspect/main.go:4:9: undefined identifier\n  run \"go -C "+quoted(root)+" build ./inspect\" to see the full build error\n")
 	writeAdapter(adapter)
 	check("repaired", 0, "")
 }
@@ -497,7 +511,7 @@ func TestDevStrictGrammarAndConfigOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	if exit := run(context.Background(), []string{"dev", "--project-root", root}, &stdout, &stderr, deps); exit != 1 || stderr.String() != "frank: invalid_config: frank.toml is invalid: line 1: unknown setting unknown; dev.server_package is missing or empty; dev.server_origin is missing or empty\n" {
+	if exit := run(context.Background(), []string{"dev", "--project-root", root}, &stdout, &stderr, deps); exit != 1 || stderr.String() != "frank: invalid_config: frank.toml is invalid: line 1: unknown setting unknown; dev.server_package is missing or empty; dev.server_origin is missing or empty\n  run \"frank help dev\" to see a complete one\n" {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
 }

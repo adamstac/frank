@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tonight’s setlist</title>
+  {{range .Entry.Styles}}<link rel="stylesheet" href="{{.}}">
+  {{end}}<script id="songs" type="application/json">{{.Songs}}</script>
+  {{range .Entry.Scripts}}<script type="module" src="{{.}}"></script>
+  {{end}}</head>
+<body>
+  <div id="app"></div>
+</body>
+</html>

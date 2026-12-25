@@ -34,13 +34,13 @@ func TestInspectAndRoutesFindTheProject(t *testing.T) {
 	for _, tc := range []struct {
 		name, dir, entrypoint string
 		args                  []string
-		rootLine              string
+		start, rootLine       string
 	}{
-		{"no flags", root, "./cmd/inspect", []string{"routes"}, choiceHint(".", "./cmd/inspect")},
-		{"no flags in a nested directory", nested, "./cmd/inspect", []string{"inspect"}, choiceHint("../..", "./cmd/inspect")},
-		{"only the entrypoint", nested, "./tools/graph", []string{"routes", "--entrypoint", "./tools/graph"}, choiceHint("../..", "./tools/graph")},
-		{"only the root", t.TempDir(), "./cmd/inspect", []string{"routes", "--project-root", root}, choiceHint(root, "./cmd/inspect")},
-		{"both flags", nested, "./tools/graph", []string{"routes", "--project-root", "../..", "--entrypoint", "./tools/graph"}, ""},
+		{"no flags", root, "./cmd/inspect", []string{"routes"}, "go ", choiceHint(".", "./cmd/inspect")},
+		{"no flags in a nested directory", nested, "./cmd/inspect", []string{"inspect"}, "go -C ../.. ", choiceHint("../..", "./cmd/inspect")},
+		{"only the entrypoint", nested, "./tools/graph", []string{"routes", "--entrypoint", "./tools/graph"}, "go -C ../.. ", choiceHint("../..", "./tools/graph")},
+		{"only the root", t.TempDir(), "./cmd/inspect", []string{"routes", "--project-root", root}, "go -C " + quoted(root) + " ", choiceHint(root, "./cmd/inspect")},
+		{"both flags", nested, "./tools/graph", []string{"routes", "--project-root", "../..", "--entrypoint", "./tools/graph"}, "go -C ../.. ", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(tc.dir)
@@ -54,12 +54,12 @@ func TestInspectAndRoutesFindTheProject(t *testing.T) {
 				}
 				return processResult{exit: 1}, nil
 			}
-			checkFailure(t, tc.args, deps, 1, "frank: build_failed: inspection adapter build failed\n  run \"go build "+tc.entrypoint+"\" in the project root to see the full build error\n"+tc.rootLine)
+			checkFailure(t, tc.args, deps, 1, "frank: build_failed: inspection adapter build failed\n  run \""+tc.start+"build "+tc.entrypoint+"\" to see the full build error\n"+tc.rootLine)
 			if !built {
 				t.Error("nothing was built")
 			}
 			deps = childFailure("")
-			checkFailure(t, tc.args, deps, 1, "frank: child_failed: inspection adapter failed\n  run \"go run "+tc.entrypoint+"\" in the project root to see its own error\n"+tc.rootLine)
+			checkFailure(t, tc.args, deps, 1, "frank: child_failed: inspection adapter failed\n  run \""+tc.start+"run "+tc.entrypoint+"\" to see its own error\n"+tc.rootLine)
 		})
 	}
 	t.Run("no module", func(t *testing.T) {
@@ -107,7 +107,7 @@ func TestMissingEntrypointFolderIsExplained(t *testing.T) {
 		}
 	}
 	const latest, steps = "\n  run \"go run frankgo.dev/frank/cmd/frank@latest help ", "\" to see the program to put there\n" + elsewhereHint
-	const takes = "\n  --entrypoint takes a path from that root, such as ./cmd/inspect\n" + foundRootHint
+	const other = "\" to see the program to put there\n  if yours is somewhere else, add --entrypoint and its path from that root, such as ./cmd/inspect\n" + foundRootHint
 	for _, tc := range []struct {
 		dir  string
 		args []string
@@ -117,9 +117,9 @@ func TestMissingEntrypointFolderIsExplained(t *testing.T) {
 		{nested, []string{"inspect"}, `project root "../.." has no Go program in ./cmd/inspect` + latest + "inspect" + steps + foundRootHint},
 		{nested, []string{"routes", "--project-root", "../../internal/.."}, `project root "../../internal/.." has no Go program in ./cmd/inspect` + latest + "routes" + steps},
 		{outside, []string{"routes", "--project-root", root}, `project root "` + root + `" has no Go program in ./cmd/inspect` + latest + "routes" + steps},
-		{filepath.Join(root, "internal"), []string{"routes", "--entrypoint", "./inspect"}, `project root ".." has no Go program in ./inspect` + takes},
-		{root, []string{"inspect", "--entrypoint", "./file/inspect"}, `project root "." has no Go program in ./file/inspect` + takes},
-		{root, []string{"inspect", "--entrypoint", "./a\x1b[31m"}, `project root "." has no Go program in "./a\x1b[31m"` + takes},
+		{filepath.Join(root, "internal"), []string{"routes", "--entrypoint", "./inspect"}, `project root ".." has no Go program in ./inspect` + latest + "routes" + other},
+		{root, []string{"inspect", "--entrypoint", "./file/inspect"}, `project root "." has no Go program in ./file/inspect` + latest + "inspect" + other},
+		{root, []string{"inspect", "--entrypoint", "./a\x1b[31m"}, `project root "." has no Go program in "./a\x1b[31m"` + latest + "inspect" + other},
 	} {
 		t.Chdir(tc.dir)
 		checkFailure(t, tc.args, offlineDependencies(t), 1, "frank: invalid_entrypoint: "+tc.want)
@@ -214,7 +214,7 @@ func checkBuiltIn(t *testing.T, want, shown string) {
 			built = dir
 			return processResult{exit: 1}, nil
 		}
-		checkFailure(t, []string{command}, deps, 1, "frank: build_failed: inspection adapter build failed\n  run \"go build ./cmd/inspect\" in the project root to see the full build error\n"+choiceHint(shown, "./cmd/inspect"))
+		checkFailure(t, []string{command}, deps, 1, "frank: build_failed: inspection adapter build failed\n  run \""+graphRequest{shownRoot: shown}.goCommand()+"build ./cmd/inspect\" to see the full build error\n"+choiceHint(shown, "./cmd/inspect"))
 		if built != want {
 			t.Errorf("PWD=%s: %s built in %q, want %q", os.Getenv("PWD"), command, built, want)
 		}
@@ -253,7 +253,7 @@ func TestFoundFolderIsTheOneThatIsUsed(t *testing.T) {
 		t.Errorf("found %+v, %v", found, err)
 	}
 	gone := projectDirectory{path: filepath.Join(elsewhere, "private"), shown: ".."}
-	if _, err := canonicalDirectory(t.Context(), gone); err == nil || err.message != `project root ".." does not exist; pass the project's directory, such as .` {
+	if _, err := canonicalDirectory(t.Context(), gone); err == nil || err.message != `project root ".." does not exist; pass the project's directory, or go there and pass .` {
 		t.Errorf("got %v", err)
 	}
 }
@@ -377,7 +377,7 @@ func TestLinksThatDoNotChangeTheEntrypointAreAccepted(t *testing.T) {
 		built = dir + " " + args[len(args)-1]
 		return processResult{exit: 1}, nil
 	}
-	checkFailure(t, []string{"routes", "--entrypoint", "./cmd/linked"}, deps, 1, "frank: build_failed: inspection adapter build failed\n  run \"go build ./cmd/linked\" in the project root to see the full build error\n"+choiceHint(".", "./cmd/linked"))
+	checkFailure(t, []string{"routes", "--entrypoint", "./cmd/linked"}, deps, 1, "frank: build_failed: inspection adapter build failed\n  run \"go build ./cmd/linked\" to see the full build error\n"+choiceHint(".", "./cmd/linked"))
 	if built != outer+" ./cmd/linked" {
 		t.Errorf("built %q", built)
 	}
@@ -385,7 +385,7 @@ func TestLinksThatDoNotChangeTheEntrypointAreAccepted(t *testing.T) {
 
 func TestEveryFailureSaysWhatFrankUsed(t *testing.T) {
 	outer := nestedProjects(t)
-	const invalid = "malformed_envelope: inspection adapter returned an invalid envelope\n" + entrypointHint
+	invalid := "malformed_envelope: inspection adapter returned an invalid envelope\n" + entrypointHint("frank", commandRoutes)
 	const slow = "child_timeout: the entrypoint took longer than 30 seconds, including its build; it must exit by itself, so it must not start a server\n"
 	const defaults = "  the project root is \"../..\" and the entrypoint is ./cmd/inspect; to change them, pass --project-root or --entrypoint\n"
 	prints := func(text string) dependencies {
@@ -417,10 +417,10 @@ func TestEveryFailureSaysWhatFrankUsed(t *testing.T) {
 		want  string
 	}{
 		{"prints something else", nil, prints("hello\n"), invalid + defaults},
-		{"prints an empty object", nil, prints("{}"), "unsupported_schema: inspection adapter returned an invalid envelope\n" + entrypointHint + defaults},
-		{"another module's program", nil, other, "version_unavailable: Frank CLI and project module identities could not be verified\n" + defaults},
+		{"prints an empty object", nil, prints("{}"), "unsupported_schema: inspection adapter returned an invalid envelope\n" + entrypointHint("frank", commandRoutes) + defaults},
+		{"another module's program", nil, other, "version_unavailable: Frank CLI and project module identities could not be verified\n  the program that Frank built could not be read; if go builds for another system, run \"unset GOOS GOARCH\", or \"go env -u GOOS GOARCH\" if you set them with go env -w; if not, try again\n" + defaults},
 		{"runs past the limit", nil, testDependencies(failAt(2, processResult{timedOut: true})), slow + defaults},
-		{"cleanup fails too", nil, stuck, "child_failed: inspection adapter failed\n" + defaults},
+		{"cleanup fails too", nil, stuck, "child_failed: inspection adapter failed\n  run \"go -C ../.. run ./cmd/inspect\" to see its own error\n" + defaults},
 		{"typed root", []string{"--project-root", "../../../inner"}, prints("hello\n"), invalid + "  the project root is \"../../../inner\" and the entrypoint is ./cmd/inspect; to change them, pass --project-root or --entrypoint\n"},
 		{"typed entrypoint", []string{"--entrypoint", strange}, prints("hello\n"), invalid + "  the project root is \"../..\" and the entrypoint is \"./a\\x1b[31m\"; to change them, pass --project-root or --entrypoint\n"},
 		{"both typed", []string{"--project-root", "../..", "--entrypoint", "./cmd/inspect"}, prints("hello\n"), invalid},

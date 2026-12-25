@@ -21,8 +21,6 @@ const maxChildDiagnostics = 5
 
 const frankModule = "frankgo.dev/frank"
 
-const entrypointHint = "  an entrypoint is a program that builds the app and writes inspection.Encode's output, and nothing else, to stdout\n"
-
 const goLocation = `([A-Za-z0-9_][A-Za-z0-9_.-]*\.go:[1-9][0-9]{0,8})`
 
 var (
@@ -42,16 +40,13 @@ var diagnosticCodes = []frank.DiagnosticCode{
 	frank.DiagnosticRouteConflict,
 }
 
-func buildFailureHint(ctx context.Context, root, entrypoint string, build processResult) string {
-	if ctx.Err() != nil {
-		return ""
+func buildFailureHint(ctx context.Context, request graphRequest, help string, build processResult) string {
+	if !hasGoPackage(filepath.Join(request.root, filepath.FromSlash(request.entrypoint))) {
+		return fmt.Sprintf("  there is no Go package at %q in the project root\n", request.entrypoint) + noProgramHint(request.entrypoint, help)
 	}
-	if !hasGoPackage(filepath.Join(root, filepath.FromSlash(entrypoint))) {
-		return fmt.Sprintf("  there is no Go package at %q in the project root\n", entrypoint)
-	}
-	hint := fmt.Sprintf("  run %q in the project root to see the full build error\n", "go build "+entrypoint)
+	hint := "  run \"" + request.goCommand() + "build " + quoted(request.entrypoint) + "\" to see the full build error\n"
 	if build.exit > 0 {
-		hint = compilerHint(ctx, root, build.stderr) + hint
+		hint = compilerHint(ctx, request.root, build.stderr) + hint
 	}
 	return hint
 }
@@ -71,7 +66,7 @@ func isBuildFile(name string) bool {
 	return strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") && !strings.HasPrefix(name, "_") && !strings.HasPrefix(name, ".")
 }
 
-func childFailureHint(entrypoint string, stderr []byte) string {
+func childFailureHint(request graphRequest, stderr []byte) string {
 	var hint strings.Builder
 	shown := 0
 	for line := range bytes.Lines(stderr) {
@@ -80,7 +75,7 @@ func childFailureHint(entrypoint string, stderr []byte) string {
 			shown++
 		}
 	}
-	fmt.Fprintf(&hint, "  run %q in the project root to see its own error\n", "go run "+entrypoint)
+	hint.WriteString("  run \"" + request.goCommand() + "run " + quoted(request.entrypoint) + "\" to see its own error\n")
 	return hint.String()
 }
 
@@ -106,13 +101,20 @@ func childDiagnostic(line string) string {
 	return hint
 }
 
-func identityHint(ctx context.Context, artifact string) string {
-	if _, err := os.Stat(artifact); err != nil || ctx.Err() != nil {
-		return ""
+func entrypointHint(startedAs string, command command) string {
+	return "  an entrypoint is a program that builds the app and writes inspection.Encode's output, and nothing else, to stdout\n" +
+		fmt.Sprintf("  run \"%s help %s\" to see one\n", workingStart(startedAs), command)
+}
+
+func lacksFrank(ctx context.Context, artifact string) bool {
+	file, err := os.Stat(artifact)
+	if err != nil || ctx.Err() != nil {
+		return false
 	}
 	info, err := buildinfo.ReadFile(artifact)
-	if err == nil && (info.Main.Path == frankModule || slices.ContainsFunc(info.Deps, func(dependency *debug.Module) bool { return dependency.Path == frankModule })) {
-		return ""
+	if err != nil {
+
+		return file.Mode().Perm()&0o111 == 0
 	}
-	return entrypointHint
+	return info.Main.Path != frankModule && !slices.ContainsFunc(info.Deps, func(dependency *debug.Module) bool { return dependency.Path == frankModule })
 }

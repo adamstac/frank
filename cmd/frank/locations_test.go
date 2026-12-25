@@ -13,7 +13,7 @@ func TestProjectRootErrorsNameTheValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(root)
-	const next = "; pass the project's directory, such as .\n"
+	const next = "; pass the project's directory, or go there and pass .\n"
 	for value, problem := range map[string]string{
 		"missing":    "does not exist",
 		"file":       "is not a directory",

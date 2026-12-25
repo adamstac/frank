@@ -19,6 +19,8 @@ Commands:
             Runs on macOS and Linux only.
   version   Print the CLI's Frank module identity.
 
+inspect and routes build and run the project's own code, with your environment.
+
 Run "frank help <command>" or "frank <command> -h" for a command's flags.
 In a project, run the pinned tool: go tool frank <command>.
 `
@@ -81,9 +83,12 @@ var commandHelp = map[string]string{
 	string(commandInspect): `Usage:
   frank inspect [--project-root <dir>] [--entrypoint <./package>] [--format json]
 
-Builds the project's inspection entrypoint and prints its validated route
-graph as canonical frank.inspect/v1 JSON. The CLI and the project must use
-the same Frank version; run the project's pinned tool with go tool frank.
+Builds and runs the project's inspection entrypoint, which is the project's
+own code, with your environment. Prints its validated route graph as canonical
+frank.inspect/v1 JSON. The CLI and the project must use the same Frank
+version; run the project's pinned tool with go tool frank. The version check
+compares what the two builds recorded, so a match doesn't prove that a local
+replacement of Frank is unchanged.
 
 Flags:
   --project-root <dir>     Project directory. Default: the nearest one, here
@@ -99,9 +104,13 @@ Example:
 	string(commandRoutes): `Usage:
   frank routes [--project-root <dir>] [--entrypoint <./package>] [--format human|json]
 
-Builds the project's inspection entrypoint and prints its routes: method,
-pattern, name and source location. JSON output is the same frank.inspect/v1
-envelope that inspect prints.
+Builds and runs the project's inspection entrypoint, which is the project's
+own code, with your environment. Prints its routes: method, pattern, name and
+source location. JSON output is the same frank.inspect/v1 envelope that inspect
+prints. The CLI and the project must use the same Frank version; run the
+project's pinned tool with go tool frank. The version check compares what the
+two builds recorded, so a match doesn't prove that a local replacement of Frank
+is unchanged.
 
 Flags:
   --project-root <dir>     Project directory. Default: the nearest one, here
@@ -140,9 +149,12 @@ Example:
   frank version
 
 Prints the Frank module identity the CLI was built from, for example:
-  frank module=frankgo.dev/frank version=v0.3.3 source=module
+  frank module=frankgo.dev/frank version=v0.4.0 source=module
 
-It reads only the CLI's own build information: no project, network or files.
+The standalone "frank version" reads only the CLI's own build information: no
+project, network or files. But "go tool frank" builds and runs whichever tool
+named frank the project's go.mod lists.
+
 version accepts no flags or arguments.
 
 Example:

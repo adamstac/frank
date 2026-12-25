@@ -3,10 +3,18 @@
 package devlistener
 
 import (
-	"fmt"
+	"errors"
 	"net"
 )
 
-func inspectSocket(*net.TCPListener) error {
-	return fmt.Errorf("listener adoption is unsupported on this platform")
+var errUnsupported = errors.New("listener adoption is unsupported on this platform")
+
+func requireSocket(int) error { return errUnsupported }
+
+func closeSocket(int) error { return nil }
+
+func inspectKind(int) error { return errUnsupported }
+
+func inspectListening(*net.TCPListener) error {
+	return errUnsupported
 }

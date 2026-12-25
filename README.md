@@ -11,8 +11,8 @@ If you already have a module, skip the first command.
 
 ```sh
 go mod init example.com/songbook
-go get frankgo.dev/frank@v0.3.3
-go get -tool frankgo.dev/frank/cmd/frank@v0.3.3
+go get frankgo.dev/frank@v0.4.0
+go get -tool frankgo.dev/frank/cmd/frank@v0.4.0
 go tool frank version
 ```
 
@@ -81,16 +81,22 @@ embedded assets. Frank renders the whole page before writing the response.
 Its [inspection example](https://frankgo.dev/#inspect) shows how to list
 routes and source locations as a table or JSON without starting a server.
 
+To use React, Vue, Svelte or TypeScript, follow the
+[front end guide](https://frankgo.dev/docs/frontend).
+
 ## Optional standalone CLI
 
 The project command `go tool frank` uses the version pinned in your module.
 For a standalone `frank` binary, use the install script or the BKT client.
 
 ```sh
-curl -fsSL https://bkt.sh/adamstac/frank/install.sh | sh
+curl -fsSL https://bkt.sh/adamstac/frank/install.sh -o frank.sh && sh frank.sh
 # or
 bkt install adamstac/frank
 ```
+
+If the download fails, the first command shows an error and installs nothing.
+You can delete `frank.sh` afterwards.
 
 The standalone CLI runs on macOS and Linux, on arm64 and amd64. `frank dev`
 needs macOS or Linux, whichever way you run it.
@@ -102,6 +108,7 @@ CLI version to your project's Frank version.
 
 - [Website](https://frankgo.dev)
 - [Docs](https://frankgo.dev/docs)
+- [Guides](guides), the same docs as Markdown files, with their example files
 - [Changelog](https://frankgo.dev/changelog)
 - [Blog](https://frankgo.dev/blog)
 - [API reference](https://pkg.go.dev/frankgo.dev/frank)

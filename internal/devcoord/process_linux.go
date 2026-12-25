@@ -1,10 +1,12 @@
 package devcoord
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func groupEnded(group int, killed error) bool {
@@ -29,3 +31,5 @@ func groupEnded(group int, killed error) bool {
 	}
 	return true
 }
+
+func otherSystem(err error) bool { return errors.Is(err, syscall.ENOEXEC) }

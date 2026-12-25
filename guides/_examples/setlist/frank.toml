@@ -1,0 +1,7 @@
+[dev]
+server_package = "./cmd/dev"
+server_origin = "http://127.0.0.1:8080"
+
+[dev.vite]
+directory = "frontend"
+origin = "http://127.0.0.1:5173"

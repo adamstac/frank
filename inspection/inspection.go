@@ -34,9 +34,13 @@
 //		}
 //	}
 //
-// Then print the routes as a table, or as JSON with inspect:
+// Then print the routes as a table, or as JSON with inspect. Package frank's docs
+// show how to add the command to your module.
 //
 //	go tool frank routes --project-root . --entrypoint ./cmd/inspect
+//
+// Both commands build and run this program, which is the project's own code,
+// with your environment.
 //
 // # Route sources
 //
@@ -60,6 +64,7 @@
 package inspection
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,6 +74,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"frankgo.dev/frank"
 )
@@ -149,7 +157,7 @@ type ProtocolError struct {
 
 func (e *ProtocolError) Error() string {
 	if e == nil {
-		return "nil *inspection.ProtocolError returned as an error"
+		return "nil *inspection.ProtocolError returned as an error; return a plain nil instead"
 	}
 	return string(e.Code) + ": " + e.Message
 }
@@ -193,30 +201,32 @@ func FromApp(ctx context.Context, app *frank.App, projectRoot string) (Envelope,
 	return out, nil
 }
 
+const rootAdvice = "pass FromApp \".\" and run the entrypoint in the project's root directory"
+
 func canonicalRoot(ctx context.Context, root string) (string, error) {
 	if err := contextErr(ctx); err != nil {
 		return "", err
 	}
 	if root == "" {
-		return "", invalidSource("project root is required", nil)
+		return "", invalidSource("project root is required; "+rootAdvice, nil)
 	}
 	absolute, err := filepath.Abs(root)
 	if err != nil {
-		return "", invalidSource("project root is invalid", err)
+		return "", invalidSource("project root is invalid; "+rootAdvice, err)
 	}
 	if err := contextErr(ctx); err != nil {
 		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
-		return "", invalidSource("project root does not exist", err)
+		return "", invalidSource("project root does not exist; "+rootAdvice, err)
 	}
 	if err := contextErr(ctx); err != nil {
 		return "", err
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
-		return "", invalidSource("project root is not a directory", err)
+		return "", invalidSource("project root is not a directory; "+rootAdvice, err)
 	}
 	return resolved, nil
 }
@@ -230,7 +240,7 @@ func normalizeSource(ctx context.Context, root string, route frank.Route) (Sourc
 	}
 	absolute, err := filepath.Abs(source.File)
 	if err != nil {
-		return Source{}, invalidSource(sourceMessage(route, "has a source path that cannot be resolved"), err)
+		return Source{}, invalidSource(sourceMessage(route, "has a source path that cannot be resolved; build and inspect where the source is"), err)
 	}
 	if err := contextErr(ctx); err != nil {
 		return Source{}, err
@@ -244,11 +254,11 @@ func normalizeSource(ctx context.Context, root string, route frank.Route) (Sourc
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.Mode().IsRegular() {
-		return Source{}, invalidSource(sourceMessage(route, "has a source that is not a regular file"), err)
+		return Source{}, invalidSource(sourceMessage(route, "has a source that is not a regular file; build and inspect where the source is"), err)
 	}
 	relative, err := filepath.Rel(root, resolved)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-		return Source{}, invalidSource(sourceMessage(route, "is declared outside the project root; pass FromApp the same directory as --project-root, and declare the route in a file under it"), err)
+		return Source{}, invalidSource(sourceMessage(route, "is declared outside the project root; "+rootAdvice+", and declare the route in a file under it"), err)
 	}
 	return Source{File: filepath.ToSlash(relative), Line: source.Line}, nil
 }
@@ -259,7 +269,7 @@ func invalidSource(message string, cause error) error {
 // Encode writes canonical JSON only after complete validation and encoding.
 func Encode(ctx context.Context, w io.Writer, envelope Envelope) error {
 	if w == nil {
-		return &ProtocolError{Code: CodeWriteFailed, Message: "writer is required"}
+		return &ProtocolError{Code: CodeWriteFailed, Message: "writer is required; pass one such as os.Stdout"}
 	}
 	if err := contextErr(ctx); err != nil {
 		return err
@@ -269,43 +279,81 @@ func Encode(ctx context.Context, w io.Writer, envelope Envelope) error {
 	}
 	data, err := json.MarshalIndent(envelope, "", "  ")
 	if err != nil {
-		return &ProtocolError{Code: CodeMalformedEnvelope, Message: "cannot encode envelope", cause: fmt.Errorf("encode envelope: %w", err)}
+		return &ProtocolError{Code: CodeMalformedEnvelope, Message: "cannot encode envelope; unwrap this error for the reason", cause: fmt.Errorf("encode envelope: %w", err)}
 	}
 	if err := contextErr(ctx); err != nil {
 		return err
 	}
-	data = append(data, '\n')
+	data = append(escapeUnprintable(data), '\n')
 	n, err := w.Write(data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		return &ProtocolError{Code: CodeWriteFailed, Message: "cannot write envelope", cause: fmt.Errorf("write envelope: %w", err)}
+		return &ProtocolError{Code: CodeWriteFailed, Message: "cannot write envelope; check that the writer, usually standard output, is still open and has space", cause: fmt.Errorf("write envelope: %w", err)}
 	}
 	return nil
 }
 
+const outputAdvice = "; the entrypoint must write only Encode's output to standard output"
+
+func escapeUnprintable(document []byte) []byte {
+	unprintable := func(r rune) bool { return r >= 0x7f && !unicode.IsPrint(r) }
+	if !bytes.ContainsFunc(document, unprintable) {
+		return document
+	}
+	var escaped []byte
+	for _, r := range string(document) {
+		switch {
+		case !unprintable(r):
+			escaped = utf8.AppendRune(escaped, r)
+		case r > 0xffff:
+			high, low := utf16.EncodeRune(r)
+			escaped = fmt.Appendf(escaped, `\u%04x\u%04x`, high, low)
+		default:
+			escaped = fmt.Appendf(escaped, `\u%04x`, r)
+		}
+	}
+	return escaped
+}
+
 // Decode decodes exactly one v1 JSON document from r and validates it. It
 // doesn't limit the document's size, so limit r yourself if you don't trust its
-// source. Fields that v1 doesn't define are ignored.
+// source. Canceling ctx doesn't interrupt a read that is blocked, so give r its
+// own deadline.
+//
+// Fields that v1 doesn't define are ignored. An object that repeats a key, or
+// has a key that differs from a v1 field only in case, fails with
+// [CodeMalformedEnvelope].
 func Decode(ctx context.Context, r io.Reader) (Envelope, error) {
 	if r == nil {
-		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "reader is required"}
+		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "reader is required; pass the entrypoint's standard output"}
 	}
 	if err := contextErr(ctx); err != nil {
 		return Envelope{}, err
 	}
 	decoder := json.NewDecoder(r)
+	var document json.RawMessage
 	var envelope Envelope
-	if err := decoder.Decode(&envelope); err != nil {
-		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "invalid inspection envelope", cause: fmt.Errorf("decode envelope: %w", err)}
+	err := decoder.Decode(&document)
+	if err == nil {
+		err = json.Unmarshal(document, &envelope)
+	}
+	if err != nil {
+		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "invalid inspection envelope" + outputAdvice, cause: fmt.Errorf("decode envelope: %w", err)}
 	}
 	if err := contextErr(ctx); err != nil {
 		return Envelope{}, err
 	}
 	var extra json.RawMessage
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "inspection envelope has trailing data", cause: fmt.Errorf("decode trailing envelope data: %w", err)}
+		if err == nil {
+			err = errors.New("another JSON value follows")
+		}
+		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "inspection envelope has trailing data" + outputAdvice, cause: fmt.Errorf("decode trailing envelope data: %w", err)}
+	}
+	if err := checkKeys(document); err != nil {
+		return Envelope{}, err
 	}
 	if err := Validate(envelope); err != nil {
 		return Envelope{}, err
@@ -313,16 +361,18 @@ func Decode(ctx context.Context, r io.Reader) (Envelope, error) {
 	return envelope, nil
 }
 
+const envelopeAdvice = "; use the envelope that this version of Frank's FromApp returns, unchanged"
+
 // Validate validates the complete v1 contract.
 func Validate(e Envelope) error {
 	if e.Schema != string(SchemaV1) {
-		return &ProtocolError{Code: CodeUnsupportedSchema, Message: "unsupported inspection schema"}
+		return &ProtocolError{Code: CodeUnsupportedSchema, Message: fmt.Sprintf("unsupported inspection schema; this Frank reads %q%s", SchemaV1, envelopeAdvice)}
 	}
 	if e.Framework != string(FrameworkVersion) || e.Routes == nil || e.Diagnostics == nil {
-		return malformed("invalid framework or missing arrays")
+		return malformed("invalid framework or missing arrays" + envelopeAdvice)
 	}
 	if len(e.Diagnostics) != 0 {
-		return malformed("successful envelope contains diagnostics")
+		return malformed("successful envelope contains diagnostics" + envelopeAdvice)
 	}
 	seenRoute, seenName := map[string]bool{}, map[string]bool{}
 	for i, r := range e.Routes {
@@ -331,10 +381,10 @@ func Validate(e Envelope) error {
 		}
 		key := r.Method + " " + r.Pattern
 		if seenRoute[key] {
-			return malformed(fmt.Sprintf("route %d, %q, is a duplicate", i+1, key))
+			return malformed(fmt.Sprintf("route %d, %q, is a duplicate%s", i+1, key, envelopeAdvice))
 		}
 		if r.Name != "" && seenName[r.Name] {
-			return malformed(fmt.Sprintf("route %d, %q, repeats the route name %q", i+1, key, r.Name))
+			return malformed(fmt.Sprintf("route %d, %q, repeats the route name %q%s", i+1, key, r.Name, envelopeAdvice))
 		}
 		seenRoute[key] = true
 		if r.Name != "" {
@@ -397,10 +447,10 @@ func Canonical(ctx context.Context, e Envelope) ([]byte, error) {
 
 func contextErr(ctx context.Context) error {
 	if ctx == nil {
-		return &ProtocolError{Code: CodeInvalidState, Message: "context is required"}
+		return &ProtocolError{Code: CodeInvalidState, Message: "context is required; pass one such as context.Background()"}
 	}
 	if err := ctx.Err(); err != nil {
-		return &ProtocolError{Code: CodeInvalidState, Message: "inspection canceled", cause: err}
+		return &ProtocolError{Code: CodeInvalidState, Message: "inspection canceled, because its context ended; pass one that lasts until it finishes", cause: err}
 	}
 	return nil
 }

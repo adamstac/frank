@@ -95,7 +95,7 @@ func TestCompilerHintFailurePrecedence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const advice = "  run \"go build ./inspect\" in the project root to see the full build error\n"
+	advice := "  run \"go -C " + quoted(root) + " build ./inspect\" to see the full build error\n"
 	const diagnostic = "main.go:2:4: undefined: privateSymbol"
 	const buildFailure = "frank: build_failed: inspection adapter build failed\n"
 	failing := func(result processResult) processRunner {
@@ -135,14 +135,14 @@ func TestCompilerHintFailurePrecedence(t *testing.T) {
 			cancel()
 			return processResult{exit: 1, stderr: []byte(diagnostic)}, ctx.Err()
 		})
-		check(ctx, t, deps, buildFailure)
+		check(ctx, t, deps, buildFailure+advice)
 	})
 	t.Run("cleanup", func(t *testing.T) {
 		deps := testDependencies(failing(processResult{exit: 1}))
 		deps.removeAll = func(path string) error {
 			return errors.Join(os.RemoveAll(path), errors.New("synthetic cleanup failure"))
 		}
-		check(t.Context(), t, deps, buildFailure)
+		check(t.Context(), t, deps, buildFailure+"  --> main.go:2:4: undefined identifier\n"+advice)
 	})
 	afterBuild := func(_ context.Context, name string, _ []string, _ string) (processResult, error) {
 		if name == "go" {
@@ -155,9 +155,9 @@ func TestCompilerHintFailurePrecedence(t *testing.T) {
 		deps.readArtifactIdentity = func(context.Context, string) (buildidentity.Identity, error) {
 			return buildidentity.Identity{}, errors.New("synthetic identity failure")
 		}
-		check(t.Context(), t, deps, "frank: version_unavailable: Frank CLI and project module identities could not be verified\n")
+		check(t.Context(), t, deps, "frank: version_unavailable: Frank CLI and project module identities could not be verified\n  the program that Frank built could not be read; if go builds for another system, run \"unset GOOS GOARCH\", or \"go env -u GOOS GOARCH\" if you set them with go env -w; if not, try again\n")
 	})
 	t.Run("runtime", func(t *testing.T) {
-		check(t.Context(), t, testDependencies(afterBuild), "frank: child_failed: inspection adapter failed\n  run \"go run ./inspect\" in the project root to see its own error\n")
+		check(t.Context(), t, testDependencies(afterBuild), "frank: child_failed: inspection adapter failed\n  run \"go -C "+quoted(root)+" run ./inspect\" to see its own error\n")
 	})
 }

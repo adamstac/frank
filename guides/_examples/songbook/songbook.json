@@ -1,0 +1,37 @@
+{
+  "schema": "frank.inspect/v1",
+  "framework": "v0.1.0-alpha.2",
+  "routes": [
+    {
+      "method": "GET",
+      "pattern": "/site.css",
+      "name": "style",
+      "source": {
+        "file": "songbook.go",
+        "line": 47
+      },
+      "order": 2
+    },
+    {
+      "method": "GET",
+      "pattern": "/songs/{title}",
+      "name": "song",
+      "source": {
+        "file": "songbook.go",
+        "line": 58
+      },
+      "order": 1
+    },
+    {
+      "method": "GET",
+      "pattern": "/{$}",
+      "name": "home",
+      "source": {
+        "file": "songbook.go",
+        "line": 45
+      },
+      "order": 0
+    }
+  ],
+  "diagnostics": []
+}

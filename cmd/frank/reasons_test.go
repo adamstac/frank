@@ -5,8 +5,8 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 )
@@ -31,9 +31,10 @@ func TestFileErrorsGiveOnlyTheSystemReason(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"output", args, full, "frank: write_failed: cannot write command output: " + syscall.ENOSPC.Error() + "\n"},
-		{"help output", []string{"help"}, full, "frank: write_failed: cannot write command output: " + syscall.ENOSPC.Error() + "\n"},
-		{"no system reason", args, errors.New(secret), "frank: write_failed: cannot write command output\n"},
+		{"output", args, full, "frank: write_failed: cannot write command output: " + syscall.ENOSPC.Error() + "; check where the output goes\n"},
+		{"help output", []string{"help"}, full, "frank: write_failed: cannot write command output: " + syscall.ENOSPC.Error() + "; check where the output goes\n"},
+		{"version output", []string{"version"}, full, "frank: write_failed: cannot write command output: " + syscall.ENOSPC.Error() + "; check where the output goes\n"},
+		{"no system reason", args, errors.New(secret), "frank: write_failed: cannot write command output; check where the output goes\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stderr bytes.Buffer
@@ -48,18 +49,17 @@ func TestFileErrorsGiveOnlyTheSystemReason(t *testing.T) {
 		deps.removeAll = func(path string) error {
 			return errors.Join(remove(path), &fs.PathError{Op: "unlinkat", Path: path, Err: syscall.EBUSY})
 		}
-		checkFailure(t, args, deps, 1, "frank: cleanup_failed: cannot remove private build directory: "+syscall.EBUSY.Error()+"\n")
+		checkFailure(t, args, deps, 1, "frank: cleanup_failed: cannot remove a temporary folder: "+syscall.EBUSY.Error()+"; check TMPDIR\n")
 	})
 	t.Run("create", func(t *testing.T) {
+		t.Chdir(nestedProjects(t))
 		missing := filepath.Join(t.TempDir(), "secret")
 		for _, variable := range []string{"TMPDIR", "TMP", "TEMP"} {
 			t.Setenv(variable, missing)
 		}
-		var stdout, stderr bytes.Buffer
-		exit := run(context.Background(), args, &stdout, &stderr, offlineDependencies(t))
-		const prefix = "frank: build_failed: cannot create private build directory: "
-		if exit != 1 || !strings.HasPrefix(stderr.String(), prefix) || len(stderr.String()) <= len(prefix)+1 || strings.Contains(stderr.String(), "secret") {
-			t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
-		}
+		_, missingErr := os.Stat(missing)
+		want := "frank: build_failed: cannot create a temporary folder" + osReason(missingErr) + "; check TMPDIR\n"
+		checkFailure(t, args, offlineDependencies(t), 1, want)
+		checkFailure(t, []string{"routes"}, offlineDependencies(t), 1, want)
 	})
 }

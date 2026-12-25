@@ -28,7 +28,6 @@ var ErrNotFound = errors.New("no frank.toml was found in the project root")
 var (
 	errPackageForm   = errors.New(`dev.server_package must be a directory inside the project, written like "./cmd/server"`)
 	errDirectoryForm = errors.New(`dev.vite.directory must be a directory inside the project, written like "web"`)
-	errOriginForm    = errors.New(`must be http://127.0.0.1 with a port, such as "http://127.0.0.1:8080"`)
 )
 
 // Config is a validated development configuration.
@@ -100,7 +99,7 @@ func Load(canonicalRoot string) (Config, error) {
 		found.check(validatePackage(canonicalRoot, serverPackage))
 	}
 	if required("dev.server_origin", serverOrigin) {
-		config.ServerOrigin, config.ServerPort, err = validateOrigin("dev.server_origin", serverOrigin)
+		config.ServerOrigin, config.ServerPort, err = validateOrigin("dev.server_origin", serverOrigin, "http://127.0.0.1:8080")
 		found.check(err)
 	}
 	if len(vite) > 0 {
@@ -110,7 +109,7 @@ func Load(canonicalRoot string) (Config, error) {
 			found.check(err)
 		}
 		if required("dev.vite.origin", viteOrigin) {
-			config.Vite.Origin, config.Vite.Port, err = validateOrigin("dev.vite.origin", viteOrigin)
+			config.Vite.Origin, config.Vite.Port, err = validateOrigin("dev.vite.origin", viteOrigin, "http://127.0.0.1:5173")
 			found.check(err)
 		}
 
@@ -154,7 +153,7 @@ func readConfig(name string) (_ []byte, err error) {
 		return nil, errors.New("it is a symbolic link, not a regular file")
 	}
 	if err != nil || !named.Mode().IsRegular() || !os.SameFile(opened, named) {
-		return nil, errors.New("it changed while it was being opened")
+		return nil, errors.New("it changed while it was being opened; start frank dev again")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
 	if err != nil {
@@ -233,14 +232,15 @@ func containedDirectory(root, candidate string) (string, error) {
 	return resolved, nil
 }
 
-func validateOrigin(name, value string) (string, int, error) {
+func validateOrigin(name, value, example string) (string, int, error) {
+	wrongForm := fmt.Errorf("%s must be http://127.0.0.1 with a port, such as %q", name, example)
 	parsed, err := url.Parse(value)
 	if err != nil || !strings.HasPrefix(value, "http://") || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" || parsed.Opaque != "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || strings.Contains(value, "#") || parsed.ForceQuery {
-		return "", 0, fmt.Errorf("%s %w", name, errOriginForm)
+		return "", 0, wrongForm
 	}
 	portText := parsed.Port()
 	if portText == "" || parsed.Host != "127.0.0.1:"+portText {
-		return "", 0, fmt.Errorf("%s %w", name, errOriginForm)
+		return "", 0, wrongForm
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portText {

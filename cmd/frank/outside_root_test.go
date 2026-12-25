@@ -74,7 +74,7 @@ func Declare(app *frank.App) error { return app.Get("/", Home) }
 	t.Setenv("GOPROXY", "off")
 	t.Setenv("GOWORK", "off")
 	const direct = `err = app.Get("/", web.Home)`
-	const advice = "is declared outside the project root; pass FromApp the same directory as --project-root, and declare the route in a file under it"
+	const advice = `is declared outside the project root; pass FromApp "." and run the entrypoint in the project's root directory, and declare the route in a file under it`
 	for _, tc := range []struct{ name, declare, root string }{
 		{"wrong FromApp root", direct, "cmd/other"},
 		{"helper outside the project", `err = web.Declare(app)`, "."},

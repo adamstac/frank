@@ -7,12 +7,15 @@ import (
 	"strings"
 )
 
-const (
-	commandList  = "commands are inspect, routes, dev and version; run frank help"
-	acceptedList = "--project-root, --entrypoint and --format"
-)
+const acceptedList = "--project-root, --entrypoint and --format"
 
 var graphFlags = []string{"project-root", "entrypoint", "format"}
+
+var valueAdvice = map[string]string{
+	"project-root": "pass the project's directory, such as ., or leave the flag out",
+	"entrypoint":   "pass a package such as ./cmd/inspect, or leave the flag out",
+	"format":       "pass one such as json, or leave the flag out",
+}
 
 func usageError(message, hint string) *cliError {
 	return &cliError{code: codeUsage, message: message, buildHint: hint, exit: exitUsage}
@@ -28,7 +31,11 @@ func acceptedFlag(arg string) string {
 	return name
 }
 
-func argumentError(command command, args []string) *cliError {
+func commandError(problem, startedAs string) *cliError {
+	return usageError(fmt.Sprintf("%s; commands are inspect, routes, dev and version; run \"%s help\"", problem, workingStart(startedAs)), "")
+}
+
+func argumentError(command command, args []string, startedAs string) *cliError {
 	swallowed, assigned := "", ""
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -47,13 +54,14 @@ func argumentError(command command, args []string) *cliError {
 		flagText, value, hasValue := strings.Cut(arg, "=")
 		name := strings.TrimPrefix(flagText[1:], "-")
 		if name == "h" || name == "help" {
-			if len(args) == 1 && hasValue {
-				return usageError(fmt.Sprintf("help flags take no value; run \"frank help %s\"", command), "")
+			problem := flagText + " can't be combined with other arguments"
+			switch {
+			case len(args) == 1 && hasValue:
+				problem = "help flags take no value"
+			case len(args) == 1:
+				problem = fmt.Sprintf("unknown help flag %q", flagText)
 			}
-			if len(args) == 1 {
-				return usageError(fmt.Sprintf("unknown help flag %q; run \"frank help %s\"", flagText, command), "")
-			}
-			return usageError(fmt.Sprintf("%s can't be combined with other arguments; run \"frank help %s\"", flagText, command), "")
+			return usageError(fmt.Sprintf("%s; run \"%s help %s\"", problem, workingStart(startedAs), command), "")
 		}
 		if !slices.Contains(graphFlags, name) {
 			return usageError(fmt.Sprintf("unknown flag %q; %s accepts %s", flagText, command, acceptedList), "")
@@ -65,16 +73,16 @@ func argumentError(command command, args []string) *cliError {
 			continue
 		}
 		if i++; i == len(args) {
-			return usageError(fmt.Sprintf("--%s needs a value", name), "")
+			return usageError(fmt.Sprintf("--%s needs a value; %s", name, valueAdvice[name]), "")
 		}
 		if next := acceptedFlag(args[i]); next != "" {
-			swallowed = fmt.Sprintf("--%s needs a value, but %q follows it", name, "--"+next)
+			swallowed = fmt.Sprintf("--%s needs a value, but %q follows it; %s", name, "--"+next, valueAdvice[name])
 		}
 	}
 	if swallowed != "" {
 		return usageError(swallowed, "")
 	}
-	return usageError(fmt.Sprintf("--%s has another flag as its value", assigned), "")
+	return usageError(fmt.Sprintf("--%s has another flag as its value; %s", assigned, valueAdvice[assigned]), "")
 }
 
 func flagAsValue(given map[string]bool, args []string) bool {
@@ -103,9 +111,9 @@ func givenFlags(flags *flag.FlagSet) map[string]bool {
 func emptyValue(given map[string]bool, root, entrypoint string) *cliError {
 	switch {
 	case given["project-root"] && root == "":
-		return usageError("--project-root is empty; pass the project's directory, such as ., or leave the flag out", "")
+		return usageError("--project-root is empty; "+valueAdvice["project-root"], "")
 	case given["entrypoint"] && entrypoint == "":
-		return usageError("--entrypoint is empty; pass a package such as ./cmd/inspect, or leave the flag out", "")
+		return usageError("--entrypoint is empty; "+valueAdvice["entrypoint"], "")
 	default:
 		return nil
 	}

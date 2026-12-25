@@ -694,9 +694,9 @@ func TestRunWithoutRandomDataStartsNothing(t *testing.T) {
 			s := newSession(t, childPlan{}, childPlan{})
 			s.options.Random = bytes.NewReader(make([]byte, available))
 			s.options.tempCreated = func(string) { t.Error("the build was prepared") }
-			s.options.verifyBuiltIdentity = func(context.Context, string) *Error {
+			s.options.VerifyIdentity = func(context.Context, string) *Error {
 				t.Error("the build ran")
-				return failure(codeVersionUnavailable, "", nil)
+				return failure("version_unavailable", "", nil)
 			}
 			if err := Run(context.Background(), s.options); err == nil || err.Code != codeRandomFailed || err.Exit != 1 {
 				t.Fatalf("error = %#v", err)
@@ -711,11 +711,12 @@ func TestChildOutcomeBecomesExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		script string
 		want   int
+		how    string
 	}{
-		{"exit 0", 1},
-		{"exit 7", 7},
-		{"kill -TERM $$", 1},
-		{"kill -KILL $$", 1},
+		{"exit 0", 1, "exit status 0"},
+		{"exit 7", 7, "exit status 7"},
+		{"kill -TERM $$", 1, "signal: terminated"},
+		{"kill -KILL $$", 1, "signal: killed"},
 	} {
 		t.Run(tc.script, func(t *testing.T) {
 			t.Parallel()
@@ -729,6 +730,9 @@ func TestChildOutcomeBecomesExitStatus(t *testing.T) {
 				got := eventError(event{child: &child{name: kind}, err: outcome})
 				if got.Exit != tc.want || got.Code != Code(string(kind)+"_exited") {
 					t.Errorf("%s ending with %v = %s, exit %d; want exit %d", kind, outcome, got.Code, got.Exit, tc.want)
+				}
+				if want := string(kind) + " exited (" + tc.how + "); fix what its output reports, if anything, then start frank dev again"; got.Message != want {
+					t.Errorf("message=%q\n want=%q", got.Message, want)
 				}
 			}
 		})

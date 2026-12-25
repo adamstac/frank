@@ -77,7 +77,7 @@ func TestDevReportsThroughAPipeThatWasAlreadyNonBlocking(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 7 {
 		t.Errorf("frank ended with %v, want exit status 7", err)
 	}
-	if rest := strings.TrimLeft(strings.TrimSpace(string(<-output)), "."); rest != "frank: server_exited: server exited" {
+	if rest := strings.TrimLeft(strings.TrimSpace(string(<-output)), "."); rest != "frank: server_exited: server exited (exit status 7); fix what its output reports, if anything, then start frank dev again" {
 		t.Errorf("stderr after the stall=%q", rest)
 	}
 	s.assertNothingLeft(t)

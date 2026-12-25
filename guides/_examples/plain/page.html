@@ -1,0 +1,17 @@
+{{define "page"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tonight’s setlist</title>
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <h1>Tonight’s setlist</h1>
+  <ol>
+    {{range .}}{{template "song" .}}
+    {{end}}</ol>
+  <button>Encore</button>
+</body>
+</html>{{end}}
+{{define "song"}}<li>{{.Title}}, {{.Year}}</li>{{end}}

@@ -19,7 +19,7 @@ func projectRootError(root string, err error) *cliError {
 	case errors.Is(err, fs.ErrNotExist):
 		problem = "does not exist"
 	}
-	return &cliError{code: codeInvalidProjectRoot, message: fmt.Sprintf("project root %q %s; pass the project's directory, such as .", root, problem), exit: exitFailure}
+	return &cliError{code: codeInvalidProjectRoot, message: fmt.Sprintf("project root %q %s; pass the project's directory, or go there and pass .", root, problem), exit: exitFailure}
 }
 
 func osReason(err error) string {
@@ -82,5 +82,5 @@ func existingEntrypoint(root, entry string) (string, bool) {
 }
 
 func writeError(err error) *cliError {
-	return &cliError{code: codeWriteFailed, message: "cannot write command output" + osReason(err), exit: exitFailure}
+	return &cliError{code: codeWriteFailed, message: "cannot write command output" + osReason(err) + "; check where the output goes", exit: exitFailure}
 }

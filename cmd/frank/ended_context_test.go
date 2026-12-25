@@ -30,8 +30,8 @@ func (c *endingContext) Err() error {
 
 func TestContextThatEndsBetweenStepsIsATimeout(t *testing.T) {
 	for want, cause := range map[string]error{
-		"the command was interrupted":             context.Canceled,
-		"the command took longer than 30 seconds": context.DeadlineExceeded,
+		"the command was interrupted":                        context.Canceled,
+		"the command took longer than 30 seconds; try again": context.DeadlineExceeded,
 	} {
 		for _, tc := range []struct {
 			name         string
@@ -56,7 +56,7 @@ func TestContextThatEndsBetweenStepsIsATimeout(t *testing.T) {
 						return buildidentity.ReadFile(ctx, os.Args[0])
 					}
 				}
-				_, got := loadGraph(ctx, deps, t.TempDir(), "./x")
+				_, got := loadGraph(ctx, deps, graphRequest{root: t.TempDir(), entrypoint: "./x"})
 				if got == nil || got.code != codeChildTimeout || got.message != want || got.exit != exitFailure || !errors.Is(got, cause) {
 					t.Errorf("got %v, want child_timeout: %s", got, want)
 				}
@@ -125,7 +125,7 @@ func TestRealFailureKeepsItsCodeWhenTheContextThenEnds(t *testing.T) {
 				}
 				return buildidentity.Identity{Path: "frankgo.dev/frank", Version: tc.version}, tc.targetErr
 			}
-			if _, got := loadGraph(ctx, deps, t.TempDir(), "./x"); got == nil || got.code != tc.want {
+			if _, got := loadGraph(ctx, deps, graphRequest{root: t.TempDir(), entrypoint: "./x"}); got == nil || got.code != tc.want {
 				t.Errorf("got %v, want %s", got, tc.want)
 			}
 			if ctx.Err() == nil {
@@ -155,8 +155,8 @@ func (p *endingParent) Err() error {
 func TestContextThatEndsBeforeTheGraphIsPrinted(t *testing.T) {
 	const graph = `{"schema":"frank.inspect/v1","framework":"` + string(inspection.FrameworkVersion) + `","routes":[],"diagnostics":[]}`
 	for message, cause := range map[string]error{
-		"the command was interrupted":             context.Canceled,
-		"the command took longer than 30 seconds": context.DeadlineExceeded,
+		"the command was interrupted":                        context.Canceled,
+		"the command took longer than 30 seconds; try again": context.DeadlineExceeded,
 	} {
 		for _, tc := range []struct {
 			args   string

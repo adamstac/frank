@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"frankgo.dev/frank/internal/plaintext"
 )
 
 const defaultEntrypoint = "./cmd/inspect"
@@ -33,6 +35,10 @@ func moduleRoot() (projectDirectory, error) {
 	if err != nil {
 		return projectDirectory{shown: "."}, err
 	}
+	return moduleRootFrom(dir)
+}
+
+func moduleRootFrom(dir string) (projectDirectory, error) {
 	for relative := "."; ; relative = filepath.Join(relative, "..") {
 		info, err := os.Stat(filepath.Join(dir, "go.mod"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -76,12 +82,35 @@ func workingStart(startedAs string) string {
 	if installed(startedAs) {
 		return startInstalled
 	}
-	if root, err := moduleRoot(); err == nil && root.path != "" {
-		if data, err := os.ReadFile(filepath.Join(root.path, "go.mod")); err == nil && listsTool(string(data)) {
+	if dir, err := currentDirectory(); err == nil {
+		if goMod, _ := projectGoMod(dir); listsTool(goMod) {
 			return startTool
 		}
 	}
 	return startLatest
+}
+
+func projectGoMod(dir string) (text string, vendored bool) {
+	root, err := moduleRootFrom(dir)
+	if err != nil || root.path == "" {
+		return "", false
+	}
+	data, err := os.ReadFile(filepath.Join(root.path, "go.mod"))
+	if err != nil {
+		return "", false
+	}
+	_, err = os.Stat(filepath.Join(root.path, "vendor", "modules.txt"))
+	return string(data), err == nil
+}
+
+func declaresFrank(text string) bool {
+	for line := range strings.Lines(text) {
+		line, _, _ = strings.Cut(line, "//")
+		if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "module" {
+			return strings.Trim(fields[1], "\"`") == frankModule
+		}
+	}
+	return false
 }
 
 func listsTool(text string) bool {
@@ -135,9 +164,8 @@ func missingEntrypoint(given map[string]bool, root, shownRoot, entrypoint, help 
 		return nil
 	}
 	message := fmt.Sprintf("project root %q has no Go program in %s", shownRoot, printable(entrypoint))
-	hint := "  --entrypoint takes a path from that root, such as ./cmd/inspect\n"
+	hint := noProgramHint(entrypoint, help)
 	if entrypoint == defaultEntrypoint {
-		hint = fmt.Sprintf("  run %q to see the program to put there\n  if yours is somewhere else, add --entrypoint and its path from that root, such as ./tools/routes\n", help)
 		if link := entrypointLink(root); link != "" {
 			message += ", which goes through the link " + link
 		}
@@ -148,11 +176,19 @@ func missingEntrypoint(given map[string]bool, root, shownRoot, entrypoint, help 
 	return &cliError{code: codeInvalidEntrypoint, message: message, buildHint: hint, exit: exitFailure}
 }
 
+func noProgramHint(entrypoint, help string) string {
+	example := defaultEntrypoint
+	if entrypoint == defaultEntrypoint {
+		example = "./tools/routes"
+	}
+	return fmt.Sprintf("  run %q to see the program to put there\n  if yours is somewhere else, add --entrypoint and its path from that root, such as %s\n", help, example)
+}
+
 func printable(name string) string {
 	if quoted := strconv.Quote(name); quoted != `"`+name+`"` {
 		return quoted
 	}
-	return name
+	return plaintext.File(name)
 }
 
 func linkedEntrypoint(root, shownRoot string) *cliError {

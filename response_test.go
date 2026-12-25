@@ -319,9 +319,9 @@ func TestHijackThroughWrappers(t *testing.T) {
 	} {
 		t.Run("refused/"+name, func(t *testing.T) {
 			app := oneRoute(t, func(c *frank.Ctx) error {
-
-				if _, _, err := c.Response.(http.Hijacker).Hijack(); err != http.ErrNotSupported {
-					t.Errorf("Hijack = %v, want http.ErrNotSupported itself", err)
+				want := noInterface("hijack", "struct { http.ResponseWriter }", "http.Hijacker")
+				if _, _, err := c.Response.(http.Hijacker).Hijack(); !errors.Is(err, http.ErrNotSupported) || err.Error() != want {
+					t.Errorf("got  %v\nwant %s", err, want)
 				}
 				return nil
 			})
@@ -591,7 +591,7 @@ func TestCloseNotifyClientLeaves(t *testing.T) {
 			t.Run(fmt.Sprintf("HTTP%d/%s", major, how), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
-				handled := make(chan struct{})
+				flushed, handled := make(chan struct{}), make(chan struct{})
 				server := httptest.NewUnstartedServer(wrap(oneRoute(t, func(c *frank.Ctx) error {
 					defer close(handled)
 					if n := signals(closeNotify(c)); n != 0 {
@@ -600,6 +600,7 @@ func TestCloseNotifyClientLeaves(t *testing.T) {
 					if err := http.NewResponseController(c.Response).Flush(); err != nil {
 						t.Errorf("flush: %v", err)
 					}
+					close(flushed)
 					select {
 					case <-closeNotify(c):
 					case <-ctx.Done():
@@ -613,6 +614,7 @@ func TestCloseNotifyClientLeaves(t *testing.T) {
 				clientCtx, leave := context.WithCancel(ctx)
 				defer leave()
 				open(t, clientCtx, server, major)
+				<-flushed
 				leave()
 				<-handled
 			})
@@ -836,7 +838,7 @@ func TestMiddlewareReturnsNil(t *testing.T) {
 			}
 			for i, position := range tc.want {
 				got := build.Diagnostics[i]
-				message := fmt.Sprintf(`middleware %d of 3 for route "GET /g/{x}" returned a nil handler`, position)
+				message := fmt.Sprintf(`middleware %d of 3 (App.Use first, then the group's, then the route's) for route "GET /g/{x}" returned a nil handler; make it return an http.Handler`, position)
 				if got.Code != string(frank.DiagnosticNilMiddleware) || got.Message != message || filepath.Base(got.Source.File) != "response_test.go" || got.Source.Line != line+1 || got.Order != 0 {
 					t.Errorf("diagnostic = %+v, want nil_middleware at line %d: %s", got, line+1, message)
 				}
