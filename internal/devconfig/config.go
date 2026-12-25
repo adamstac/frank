@@ -22,6 +22,15 @@ import (
 
 const maxConfigBytes = 1 << 20
 
+// ErrNotFound reports a project root without a frank.toml.
+var ErrNotFound = errors.New("no frank.toml was found in the project root")
+
+var (
+	errPackageForm   = errors.New(`dev.server_package must be a directory inside the project, written like "./cmd/server"`)
+	errDirectoryForm = errors.New(`dev.vite.directory must be a directory inside the project, written like "web"`)
+	errOriginForm    = errors.New(`must be http://127.0.0.1 with a port, such as "http://127.0.0.1:8080"`)
+)
+
 // Config is a validated development configuration.
 type Config struct {
 	ServerPackage string
@@ -52,7 +61,9 @@ type viteDocument struct {
 	Origin    string `toml:"origin"`
 }
 
-// Load reads and validates exactly frank.toml beneath canonicalRoot.
+// Load reads and validates exactly frank.toml beneath canonicalRoot. Its error
+// text is one line of printable characters, safe to show in a terminal, and names
+// every mistake in a file that can be decoded, up to a limit.
 func Load(canonicalRoot string) (Config, error) {
 	data, err := readConfig(filepath.Join(canonicalRoot, "frank.toml"))
 	if err != nil {
@@ -61,108 +72,135 @@ func Load(canonicalRoot string) (Config, error) {
 	var raw document
 	decoder := toml.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&raw); err != nil {
-		return Config{}, fmt.Errorf("decode frank.toml: %w", err)
+	var found mistakes
+	var unknown *toml.StrictMissingError
+	if err := decoder.Decode(&raw); errors.As(err, &unknown) {
+		found.addUnknown(unknown)
+	} else if err != nil {
+		return Config{}, tomlReason(data, err)
 	}
-	if raw.Dev.ServerPackage == "" || raw.Dev.ServerOrigin == "" {
-		return Config{}, fmt.Errorf("frank.toml requires dev.server_package and dev.server_origin")
+	exact := map[string]any{}
+	if err := toml.Unmarshal(data, &exact); err != nil {
+		return Config{}, tomlReason(data, err)
 	}
-	if err := validatePackage(canonicalRoot, raw.Dev.ServerPackage); err != nil {
+	dev := found.lookup([]setting{{value: exact}}, "dev")
+	vite := found.lookup(dev, "dev.vite")
+	serverPackage := text(found.lookup(dev, "dev.server_package"))
+	serverOrigin := text(found.lookup(dev, "dev.server_origin"))
+	viteDirectory := text(found.lookup(vite, "dev.vite.directory"))
+	viteOrigin := text(found.lookup(vite, "dev.vite.origin"))
+	required := func(name, value string) bool {
+		if value == "" {
+			found.add(name + " is missing or empty")
+		}
+		return value != ""
+	}
+	config := Config{ServerPackage: serverPackage}
+	if required("dev.server_package", serverPackage) {
+		found.check(validatePackage(canonicalRoot, serverPackage))
+	}
+	if required("dev.server_origin", serverOrigin) {
+		config.ServerOrigin, config.ServerPort, err = validateOrigin("dev.server_origin", serverOrigin)
+		found.check(err)
+	}
+	if len(vite) > 0 {
+		config.Vite = &Vite{}
+		if required("dev.vite.directory", viteDirectory) {
+			config.Vite.Directory, err = validateDirectory(canonicalRoot, viteDirectory)
+			found.check(err)
+		}
+		if required("dev.vite.origin", viteOrigin) {
+			config.Vite.Origin, config.Vite.Port, err = validateOrigin("dev.vite.origin", viteOrigin)
+			found.check(err)
+		}
+
+		if config.ServerPort != 0 && config.Vite.Port == config.ServerPort {
+			found.add("dev.server_origin and dev.vite.origin must use different ports")
+		}
+	}
+	if err := found.err(); err != nil {
 		return Config{}, err
 	}
-	serverOrigin, serverPort, err := validateOrigin(raw.Dev.ServerOrigin)
-	if err != nil {
-		return Config{}, fmt.Errorf("validate dev.server_origin: %w", err)
-	}
-	config := Config{ServerPackage: raw.Dev.ServerPackage, ServerOrigin: serverOrigin, ServerPort: serverPort}
-	if raw.Dev.Vite == nil {
-		return config, nil
-	}
-	if raw.Dev.Vite.Directory == "" || raw.Dev.Vite.Origin == "" {
-		return Config{}, fmt.Errorf("frank.toml dev.vite requires directory and origin")
-	}
-	directory, err := validateDirectory(canonicalRoot, raw.Dev.Vite.Directory)
-	if err != nil {
-		return Config{}, err
-	}
-	viteOrigin, vitePort, err := validateOrigin(raw.Dev.Vite.Origin)
-	if err != nil {
-		return Config{}, fmt.Errorf("validate dev.vite.origin: %w", err)
-	}
-	if vitePort == serverPort {
-		return Config{}, fmt.Errorf("server and Vite ports must be distinct")
-	}
-	config.Vite = &Vite{Directory: directory, Origin: viteOrigin, Port: vitePort}
 	return config, nil
 }
 
 func readConfig(name string) (_ []byte, err error) {
 	file, err := openConfig(name)
 	if err != nil {
-		return nil, fmt.Errorf("open frank.toml: %w", err)
+		if _, statErr := os.Lstat(name); errors.Is(statErr, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("cannot open it: %w", systemReason(err))
 	}
 	defer func() {
 		if closeErr := file.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close frank.toml: %w", closeErr))
+			if err == nil {
+				err = fmt.Errorf("cannot close it: %w", systemReason(closeErr))
+			} else {
+				err = fmt.Errorf("%w; cannot close it: %w", err, systemReason(closeErr))
+			}
 		}
 	}()
 
 	opened, err := file.Stat()
 	if err != nil || !opened.Mode().IsRegular() {
-		return nil, fmt.Errorf("opened frank.toml is not a regular file")
+		return nil, errors.New("it is not a regular file")
 	}
 	if opened.Size() > maxConfigBytes {
-		return nil, fmt.Errorf("frank.toml exceeds %d bytes", maxConfigBytes)
+		return nil, fmt.Errorf("it is larger than %d bytes", maxConfigBytes)
 	}
 	named, err := os.Lstat(name)
+	if err == nil && named.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("it is a symbolic link, not a regular file")
+	}
 	if err != nil || !named.Mode().IsRegular() || !os.SameFile(opened, named) {
-		return nil, fmt.Errorf("frank.toml changed while opening")
+		return nil, errors.New("it changed while it was being opened")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read frank.toml: %w", err)
+		return nil, fmt.Errorf("cannot read it: %w", systemReason(err))
 	}
 	if len(data) > maxConfigBytes {
-		return nil, fmt.Errorf("frank.toml exceeds %d bytes", maxConfigBytes)
+		return nil, fmt.Errorf("it is larger than %d bytes", maxConfigBytes)
 	}
 	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("frank.toml is not valid UTF-8")
+		return nil, errors.New("it is not valid UTF-8")
 	}
 	return data, nil
 }
 
 func validatePackage(root, value string) error {
 	if !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsSpace) >= 0 || !strings.HasPrefix(value, "./") || value == "./" || strings.ContainsAny(value, "\\@") || strings.HasSuffix(value, ".go") {
-		return fmt.Errorf("dev.server_package must be one clean project-relative ./... package")
+		return errPackageForm
 	}
 	relative := strings.TrimPrefix(value, "./")
 	if path.Clean(relative) != relative {
-		return fmt.Errorf("dev.server_package must be one clean project-relative ./... package")
+		return errPackageForm
 	}
 	for _, element := range strings.Split(relative, "/") {
 		if element == "" || element == "." || element == ".." || strings.HasPrefix(element, "-") {
-			return fmt.Errorf("dev.server_package has an invalid path element")
+			return errPackageForm
 		}
 	}
 	_, err := containedDirectory(root, filepath.Join(root, filepath.FromSlash(relative)))
 	if err != nil {
-		return fmt.Errorf("validate dev.server_package directory: %w", err)
+		return fmt.Errorf("dev.server_package %s %w", printable(strconv.Quote(value)), err)
 	}
 	return nil
 }
 
 func validateDirectory(root, value string) (string, error) {
 	if !utf8.ValidString(value) || value == "" || value == "." || path.IsAbs(value) || path.Clean(value) != value || strings.ContainsAny(value, "\\\x00?#") {
-		return "", fmt.Errorf("dev.vite.directory must be a clean project-relative directory")
+		return "", errDirectoryForm
 	}
 	for _, element := range strings.Split(value, "/") {
 		if element == "" || element == "." || element == ".." || strings.HasPrefix(element, "-") {
-			return "", fmt.Errorf("dev.vite.directory has an invalid path element")
+			return "", errDirectoryForm
 		}
 	}
 	resolved, err := containedDirectory(root, filepath.Join(root, filepath.FromSlash(value)))
 	if err != nil {
-		return "", fmt.Errorf("validate dev.vite.directory: %w", err)
+		return "", fmt.Errorf("dev.vite.directory %s %w", printable(strconv.Quote(value)), err)
 	}
 	return resolved, nil
 }
@@ -170,43 +208,43 @@ func validateDirectory(root, value string) (string, error) {
 func containedDirectory(root, candidate string) (string, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
-		return "", fmt.Errorf("make project root absolute: %w", err)
+		return "", fmt.Errorf("cannot be checked, because the project root has no absolute path: %w", systemReason(err))
 	}
 	candidate, err = filepath.Abs(candidate)
 	if err != nil {
-		return "", fmt.Errorf("make directory absolute: %w", err)
+		return "", fmt.Errorf("has no absolute path: %w", systemReason(err))
 	}
 	canonicalRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", fmt.Errorf("resolve project root: %w", err)
+		return "", fmt.Errorf("cannot be checked, because the project root cannot be resolved: %w", systemReason(err))
 	}
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
-		return "", fmt.Errorf("resolve directory: %w", err)
+		return "", fmt.Errorf("cannot be used: %w", systemReason(err))
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
-		return "", fmt.Errorf("path is not an existing directory")
+		return "", errors.New("is not a directory")
 	}
 	relative, err := filepath.Rel(canonicalRoot, resolved)
 	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("directory escapes project root")
+		return "", errors.New("must be a directory below the project root")
 	}
 	return resolved, nil
 }
 
-func validateOrigin(value string) (string, int, error) {
+func validateOrigin(name, value string) (string, int, error) {
 	parsed, err := url.Parse(value)
-	if err != nil || !strings.HasPrefix(value, "http://") || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" || parsed.Opaque != "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
-		return "", 0, fmt.Errorf("origin must be an absolute loopback HTTP URL with an explicit port")
+	if err != nil || !strings.HasPrefix(value, "http://") || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" || parsed.Opaque != "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || strings.Contains(value, "#") || parsed.ForceQuery {
+		return "", 0, fmt.Errorf("%s %w", name, errOriginForm)
 	}
 	portText := parsed.Port()
 	if portText == "" || parsed.Host != "127.0.0.1:"+portText {
-		return "", 0, fmt.Errorf("origin must use host 127.0.0.1 and one explicit decimal port")
+		return "", 0, fmt.Errorf("%s %w", name, errOriginForm)
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portText {
-		return "", 0, fmt.Errorf("origin port must be decimal in the range 1-65535")
+		return "", 0, errors.New(name + " must have a port from 1 to 65535, without leading zeros")
 	}
 	return "http://127.0.0.1:" + portText, port, nil
 }

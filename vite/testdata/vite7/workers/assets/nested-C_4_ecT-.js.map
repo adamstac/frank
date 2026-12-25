@@ -1,0 +1,1 @@
+{"version":3,"file":"nested-C_4_ecT-.js","sources":["../src/nested.ts"],"sourcesContent":["postMessage(\"nested\")\n"],"names":[],"mappings":"AAAA,YAAY,QAAQ"}

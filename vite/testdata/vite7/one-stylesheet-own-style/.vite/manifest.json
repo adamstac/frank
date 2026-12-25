@@ -1,0 +1,27 @@
+{
+  "src/both.ts": {
+    "file": "assets/both-ChOYQ2hm.js",
+    "name": "both",
+    "src": "src/both.ts",
+    "isEntry": true,
+    "assets": [
+      "assets/style-2c7Oc0B8.css"
+    ]
+  },
+  "src/other.ts": {
+    "file": "assets/other-CZD_IHNG.js",
+    "name": "other",
+    "src": "src/other.ts",
+    "isEntry": true
+  },
+  "src/plain.ts": {
+    "file": "assets/plain-C6BBz62t.js",
+    "name": "plain",
+    "src": "src/plain.ts",
+    "isEntry": true
+  },
+  "style.css": {
+    "file": "assets/style-BDGFbe10.css",
+    "src": "style.css"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "src/newurl.ts": {
+    "file": "assets/newurl-ClzBpncd.js",
+    "name": "newurl",
+    "src": "src/newurl.ts",
+    "isEntry": true,
+    "assets": [
+      "assets/style-B20BHdZo.css"
+    ]
+  },
+  "style.css": {
+    "file": "assets/style-DAW7TvUU.css",
+    "src": "style.css"
+  }
+}

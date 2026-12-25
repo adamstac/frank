@@ -67,6 +67,34 @@ func distinctPorts(t *testing.T) (int, int) {
 	return 0, 0
 }
 
+func startRun(t *testing.T, ctx context.Context, cancel context.CancelFunc, o Options) chan *Error {
+	t.Helper()
+	done, ended := make(chan *Error, 1), make(chan struct{})
+	go func() { defer close(ended); done <- Run(ctx, o) }()
+	t.Cleanup(func() { cancel(); <-ended })
+	return done
+}
+
+func startRunAfterBuild(t *testing.T, ctx context.Context, cancel context.CancelFunc, o Options) chan *Error {
+	t.Helper()
+	started := make(chan struct{})
+	o.afterChildrenStarted = func() { close(started) }
+	done := startRun(t, ctx, cancel, o)
+	for deadline := time.Now().Add(readyLimit); ; time.Sleep(10 * time.Millisecond) {
+		select {
+		case <-started:
+			return done
+		default:
+		}
+		if len(done) > 0 {
+			t.Fatalf("the session ended before its children started: %#v", <-done)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the children never started")
+		}
+	}
+}
+
 func waitRunResult(t *testing.T, done <-chan *Error, label string) *Error {
 	t.Helper()
 	select {
@@ -80,7 +108,7 @@ func waitRunResult(t *testing.T, done <-chan *Error, label string) *Error {
 
 const readyLimit = buildLimit + startupLimit + 5*time.Second
 
-func waitReady(stderr *os.File, timeout time.Duration) error {
+func waitReady(stderr *os.File, done chan *Error, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		output, err := os.ReadFile(stderr.Name())
@@ -89,6 +117,14 @@ func waitReady(stderr *os.File, timeout time.Duration) error {
 		}
 		if bytes.Contains(output, []byte("frank: ready:")) {
 			return nil
+		}
+		if len(done) > 0 {
+			outcome := <-done
+			done <- outcome
+			if outcome == nil {
+				return errors.New("the session ended before it was ready")
+			}
+			return fmt.Errorf("the session ended before it was ready: %w: %w", outcome, outcome.Cause)
 		}
 		if time.Now().After(deadline) {
 			return errors.New("readiness announcement exceeded bound")
@@ -210,9 +246,8 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 		record("authoritative closed")
 		return listener.Close()
 	}
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
-	if err := waitReady(o.Stderr, readyLimit); err != nil {
+	done := startRun(t, ctx, cancel, o)
+	if err := waitReady(o.Stderr, done, readyLimit); err != nil {
 		cancel()
 		_ = waitRunResult(t, done, "ownership order failed readiness")
 		t.Fatal(err)
@@ -444,15 +479,14 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 			o.tempCreated = func(path string) { temp = path }
 			var err *Error
 			if tc.wantSuccess {
-				done := make(chan *Error, 1)
-				go func() { done <- Run(ctx, o) }()
+				done := startRunAfterBuild(t, ctx, cancel, o)
 				_ = waitFilePID(t, pidFile)
 				if writeErr := os.WriteFile(trigger, nil, 0o600); writeErr != nil {
 					cancel()
 					_ = waitRunResult(t, done, tc.name+" failed trigger")
 					t.Fatal(writeErr)
 				}
-				if readyErr := waitReady(o.Stderr, readyLimit); readyErr != nil {
+				if readyErr := waitReady(o.Stderr, done, readyLimit); readyErr != nil {
 					cancel()
 					_ = waitRunResult(t, done, tc.name+" failed readiness")
 					t.Fatal(readyErr)

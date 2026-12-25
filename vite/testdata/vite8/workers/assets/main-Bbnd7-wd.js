@@ -1,0 +1,2 @@
+var e=new Worker(new URL(`/assets/worker-ByM4pajX.js`,``+import.meta.url),{type:`module`}),t=new Worker(new URL(`/assets/my%20worker%20(1)-BnH1sVp5.js`,``+import.meta.url),{type:`module`});console.log(e,t);
+//# sourceMappingURL=main-Bbnd7-wd.js.map

@@ -1,0 +1,40 @@
+{
+  "src/main.ts": {
+    "file": "assets/main-Bbnd7-wd.js",
+    "name": "main",
+    "src": "src/main.ts",
+    "isEntry": true,
+    "assets": [
+      "assets/worker-ByM4pajX.js",
+      "assets/my worker (1)-BnH1sVp5.js"
+    ]
+  },
+  "_worker_assets/nested-Ii2Y7NXn.js": {
+    "src": "src/nested.ts",
+    "file": "assets/nested-Ii2Y7NXn.js",
+    "isWorkerEntry": true,
+    "name": "nested",
+    "isDynamicEntry": false,
+    "isWorker": true
+  },
+  "_worker_assets/worker-ByM4pajX.js": {
+    "src": "src/worker.ts",
+    "file": "assets/worker-ByM4pajX.js",
+    "assets": [
+      "assets/picture-DI8b0nTG.svg",
+      "assets/nested-Ii2Y7NXn.js"
+    ],
+    "isWorkerEntry": true,
+    "name": "worker",
+    "isDynamicEntry": false,
+    "isWorker": true
+  },
+  "_worker_assets/my worker (1)-BnH1sVp5.js": {
+    "src": "src/my worker (1).ts",
+    "file": "assets/my worker (1)-BnH1sVp5.js",
+    "isWorkerEntry": true,
+    "name": "my worker (1)",
+    "isDynamicEntry": false,
+    "isWorker": true
+  }
+}

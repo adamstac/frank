@@ -20,9 +20,53 @@
 //
 // Then run the copy that go.mod pins:
 //
-//	go tool frank routes --project-root . --entrypoint ./cmd/inspect
+//	go tool frank routes
 //
 // frank dev runs on macOS and Linux only.
+//
+// # The inspection entrypoint
+//
+// The inspect and routes commands build and run a small program that you
+// write. It builds your app, writes its route graph to standard output and
+// exits. It starts no server and prints nothing else. Here, web.NewApp is your
+// own constructor, the one your server uses: it declares the routes, calls
+// Build and returns the App. Save this as cmd/inspect/main.go and change the
+// web import:
+//
+//	package main
+//
+//	import (
+//		"context"
+//		"log"
+//		"os"
+//
+//		"example.com/shop/web"
+//		"frankgo.dev/frank/inspection"
+//	)
+//
+//	func main() {
+//		app, err := web.NewApp()
+//		if err != nil {
+//			log.Fatal(err)
+//		}
+//		ctx := context.Background()
+//		graph, err := inspection.FromApp(ctx, app, ".")
+//		if err != nil {
+//			log.Fatal(err)
+//		}
+//		if err := inspection.Encode(ctx, os.Stdout, graph); err != nil {
+//			log.Fatal(err)
+//		}
+//	}
+//
+// # When something fails
+//
+// The inspect and routes commands report failures on standard error as
+// "frank: <code>: <message>". Their exit status is 1 for a problem in the
+// project, and 2 for a problem in the command line. If the entrypoint fails,
+// run it yourself in the project's root directory to read its error:
+//
+//	go run ./cmd/inspect
 package main
 
 import (
@@ -48,7 +92,10 @@ import (
 	"frankgo.dev/frank/internal/devcoord"
 )
 
-const outputLimit = 4 << 20
+const (
+	outputLimit    = 4 << 20
+	commandTimeout = 30 * time.Second
+)
 
 type cliCode string
 type command string
@@ -98,6 +145,7 @@ type processResult struct {
 	stdout, stderr                 []byte
 	exit                           int
 	timedOut                       bool
+	interrupted                    bool
 	stdoutOverflow, stderrOverflow bool
 }
 type processRunner func(context.Context, string, []string, string) (processResult, error)
@@ -108,6 +156,7 @@ type dependencies struct {
 	runningIdentity      func() (buildidentity.Identity, buildidentity.Source, error)
 	readArtifactIdentity func(context.Context, string) (buildidentity.Identity, error)
 	removeAll            func(string) error
+	startedAs            string
 }
 
 func productionDependencies() dependencies {
@@ -117,10 +166,9 @@ func productionDependencies() dependencies {
 		runningIdentity:      buildidentity.Running,
 		readArtifactIdentity: buildidentity.ReadFile,
 		removeAll:            os.RemoveAll,
+		startedAs:            os.Args[0],
 	}
 }
-
-const unknownCommand = "command must be inspect, routes, dev, or version; run frank help"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -136,7 +184,7 @@ func run(parent context.Context, args []string, stdout, stderr io.Writer, deps d
 		return runHelp(text, stdout, stderr)
 	}
 	if len(args) == 0 {
-		return report(stderr, &cliError{code: codeUsage, message: unknownCommand, exit: exitUsage})
+		return report(stderr, usageError("no command given; "+commandList, ""))
 	}
 	if args[0] == "version" {
 		return runVersion(args[1:], stdout, stderr, deps.runningIdentity)
@@ -145,9 +193,9 @@ func run(parent context.Context, args []string, stdout, stderr io.Writer, deps d
 		return runDev(parent, args[1:], stdout, stderr, deps.development)
 	}
 	if args[0] != string(commandInspect) && args[0] != string(commandRoutes) {
-		return report(stderr, &cliError{code: codeUsage, message: unknownCommand, exit: exitUsage})
+		return report(stderr, usageError(fmt.Sprintf("unknown command %q; %s", args[0], commandList), ""))
 	}
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, commandTimeout)
 	defer cancel()
 	command := command(args[0])
 	flags := flag.NewFlagSet(string(command), flag.ContinueOnError)
@@ -155,22 +203,51 @@ func run(parent context.Context, args []string, stdout, stderr io.Writer, deps d
 	rootFlag := flags.String("project-root", "", "explicit project root")
 	entrypoint := flags.String("entrypoint", "", "inspection package")
 	format := flags.String("format", string(map[bool]outputFormat{true: formatJSON, false: formatHuman}[command == commandInspect]), "json or human")
-	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *rootFlag == "" || *entrypoint == "" {
-		return report(stderr, &cliError{code: codeUsage, message: "--project-root and --entrypoint are required and runtime arguments are forbidden", exit: exitUsage})
+	parseErr := flags.Parse(args[1:])
+	given := givenFlags(flags)
+	if parseErr != nil || flags.NArg() != 0 || flagAsValue(given, args[1:]) {
+		return report(stderr, argumentError(command, args[1:]))
+	}
+	if err := emptyValue(given, *rootFlag, *entrypoint); err != nil {
+		return report(stderr, err)
 	}
 	if *format != string(formatJSON) && !(command == commandRoutes && *format == string(formatHuman)) {
-		return report(stderr, &cliError{code: codeUsage, message: "unsupported format", exit: exitUsage})
+		return report(stderr, formatError(command, *format))
+	}
+	project := projectDirectory{path: *rootFlag, shown: *rootFlag}
+	if !given["project-root"] {
+		found, err := defaultRoot(command, deps.startedAs)
+		if err != nil {
+			return report(stderr, err)
+		}
+		project = found
+	}
+	if !given["entrypoint"] {
+		*entrypoint = defaultEntrypoint
 	}
 	outputFormat := outputFormat(*format)
-	root, rootErr := canonicalProjectRoot(ctx, *rootFlag)
+	root, rootErr := canonicalDirectory(ctx, project)
 	if rootErr != nil {
 		return report(stderr, rootErr)
 	}
-	if err := validateEntrypoint(*entrypoint); err != nil {
+	if err := validateEntrypoint(root, *entrypoint); err != nil {
 		return report(stderr, err)
+	}
+	if !given["project-root"] || !given["entrypoint"] {
+		if err := missingEntrypoint(given, root, project.shown, *entrypoint, workingStart(deps.startedAs)+" help "+string(command)); err != nil {
+			return report(stderr, err)
+		}
+	}
+	if !given["entrypoint"] {
+		if err := linkedEntrypoint(root, project.shown); err != nil {
+			return report(stderr, err)
+		}
 	}
 	envelope, loadErr := loadGraph(ctx, deps, root, *entrypoint)
 	if loadErr != nil {
+		if !given["project-root"] || !given["entrypoint"] {
+			loadErr.buildHint += choiceHint(project.shown, *entrypoint)
+		}
 		return report(stderr, loadErr)
 	}
 	var output []byte
@@ -181,10 +258,13 @@ func run(parent context.Context, args []string, stdout, stderr io.Writer, deps d
 		output, presentationErr = humanRoutes(envelope)
 	}
 	if presentationErr != nil {
+		if ended := contextFailure(ctx, presentationErr); ended != nil {
+			return report(stderr, ended)
+		}
 		return report(stderr, &cliError{code: codeMalformedEnvelope, message: "cannot present validated graph", exit: exitFailure})
 	}
 	if _, writeErr := stdout.Write(output); writeErr != nil {
-		return report(stderr, &cliError{code: codeWriteFailed, message: "cannot write command output", exit: exitFailure})
+		return report(stderr, writeError(writeErr))
 	}
 	return int(exitSuccess)
 }
@@ -212,15 +292,34 @@ func runVersion(args []string, stdout, stderr io.Writer, runningIdentity func() 
 
 func runDev(ctx context.Context, args []string, stdout, stderr io.Writer, runDevelopment func(context.Context, devcoord.Options) *devcoord.Error) int {
 	if len(args) != 2 || args[0] != "--project-root" || args[1] == "" {
-		return report(stderr, &cliError{code: codeUsage, message: "dev requires exactly --project-root <explicit>", exit: exitUsage})
+		message := "dev takes only --project-root and one folder, as two separate arguments"
+		if len(args) == 0 || args[0] == "--project-root=" || args[0] == "--project-root" && (len(args) == 1 || args[1] == "") {
+			message = "--project-root is required"
+		}
+		return report(stderr, &cliError{code: codeUsage, message: message + "\n  example: go tool frank dev --project-root .", exit: exitUsage})
 	}
+
+	ending := []os.Signal{syscall.SIGQUIT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		ending = append(ending, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(ctx, ending...)
+	defer stop()
+
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
 	root, rootErr := canonicalProjectRoot(ctx, args[1])
 	if rootErr != nil {
 		return report(stderr, rootErr)
 	}
 	config, err := devconfig.Load(root)
 	if err != nil {
-		return report(stderr, &cliError{code: codeInvalidConfig, message: "frank.toml is invalid", cause: fmt.Errorf("load development config: %w", err), exit: exitFailure})
+		message := err.Error()
+		if !errors.Is(err, devconfig.ErrNotFound) {
+			message = "frank.toml is invalid: " + message
+		}
+		return report(stderr, &cliError{code: codeInvalidConfig, message: message, cause: fmt.Errorf("load development config: %w", err), exit: exitFailure})
 	}
 	outputFile, _ := stdout.(*os.File)
 	errorFile, _ := stderr.(*os.File)
@@ -231,46 +330,54 @@ func runDev(ctx context.Context, args []string, stdout, stderr io.Writer, runDev
 }
 
 func canonicalProjectRoot(ctx context.Context, root string) (string, *cliError) {
+	return canonicalDirectory(ctx, projectDirectory{path: root, shown: root})
+}
+
+func canonicalDirectory(ctx context.Context, project projectDirectory) (string, *cliError) {
 	if err := ctx.Err(); err != nil {
-		return "", &cliError{code: codeChildTimeout, message: "inspection command timed out", cause: err, exit: exitFailure}
+		return "", contextError(err)
 	}
-	absolute, err := filepath.Abs(root)
+	absolute, err := filepath.Abs(project.path)
 	if err != nil {
-		return "", &cliError{code: codeInvalidProjectRoot, message: "project root is invalid", exit: exitFailure}
+		return "", projectRootError(project.shown, err)
 	}
 	resolved, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
-		return "", &cliError{code: codeInvalidProjectRoot, message: "project root does not exist", exit: exitFailure}
+		return "", projectRootError(project.shown, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return "", &cliError{code: codeChildTimeout, message: "inspection command timed out", cause: err, exit: exitFailure}
+		return "", contextError(err)
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
-		return "", &cliError{code: codeInvalidProjectRoot, message: "project root is not a directory", exit: exitFailure}
+		return "", projectRootError(project.shown, err)
 	}
 	return resolved, nil
 }
-func validateEntrypoint(entry string) *cliError {
+func validateEntrypoint(root, entry string) *cliError {
+	if !validEntrypoint(entry) {
+		return &cliError{code: codeInvalidEntrypoint, message: entrypointMessage(root, entry), exit: exitUsage}
+	}
+	return nil
+}
+
+func validEntrypoint(entry string) bool {
 	if !strings.HasPrefix(entry, "./") || entry == "./" || filepath.IsAbs(entry) || strings.Contains(entry, "\\") || strings.Contains(entry, "@") || strings.HasSuffix(entry, ".go") || strings.ContainsAny(entry, " \t\r\n") || strings.HasPrefix(entry, "-") {
-		return &cliError{code: codeInvalidEntrypoint, message: "entrypoint must be one clean project-relative ./... package", exit: exitUsage}
+		return false
 	}
 	relative := strings.TrimPrefix(entry, "./")
 	clean := filepath.ToSlash(filepath.Clean(relative))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "-") || entry != "./"+clean {
-		return &cliError{code: codeInvalidEntrypoint, message: "entrypoint must remain under project root", exit: exitUsage}
-	}
-	return nil
+	return clean != "." && clean != ".." && !strings.HasPrefix(clean, "../") && !strings.HasPrefix(clean, "-") && entry == "./"+clean
 }
 
 func loadGraph(ctx context.Context, deps dependencies, root, entrypoint string) (envelope inspection.Envelope, resultErr *cliError) {
 	tempDir, err := os.MkdirTemp("", "frank-inspect-")
 	if err != nil {
-		return inspection.Envelope{}, &cliError{code: codeBuildFailed, message: "cannot create private build directory", exit: exitFailure}
+		return inspection.Envelope{}, &cliError{code: codeBuildFailed, message: "cannot create private build directory" + osReason(err), exit: exitFailure}
 	}
 	defer func() {
 		if err := deps.removeAll(tempDir); err != nil {
-			cleanup := &cliError{code: codeCleanupFailed, message: "cannot remove private build directory", cause: fmt.Errorf("remove temporary adapter directory: %w", err), exit: exitFailure}
+			cleanup := &cliError{code: codeCleanupFailed, message: "cannot remove private build directory" + osReason(err), cause: fmt.Errorf("remove temporary adapter directory: %w", err), exit: exitFailure}
 			if resultErr == nil {
 				resultErr = cleanup
 			} else {
@@ -282,20 +389,29 @@ func loadGraph(ctx context.Context, deps dependencies, root, entrypoint string) 
 	binary := filepath.Join(tempDir, "adapter")
 	build, runErr := deps.process(ctx, "go", []string{"build", "-o", binary, entrypoint}, root)
 	if e := processFailure(build, runErr, codeBuildFailed, "inspection adapter build failed"); e != nil {
-		if e.code == codeBuildFailed && build.exit > 0 {
-			e.buildHint = compilerHint(ctx, root, build.stderr)
+		if e.code == codeBuildFailed {
+			e.buildHint = buildFailureHint(ctx, root, entrypoint, build)
 		}
 		return inspection.Envelope{}, e
 	}
 	if identityErr := verifyArtifactIdentity(ctx, binary, deps.runningIdentity, deps.readArtifactIdentity); identityErr != nil {
+		if identityErr.code == codeVersionUnavailable {
+			identityErr.buildHint = identityHint(ctx, binary)
+		}
 		return inspection.Envelope{}, identityErr
 	}
 	child, runErr := deps.process(ctx, binary, nil, root)
 	if e := processFailure(child, runErr, codeChildFailed, "inspection adapter failed"); e != nil {
+		if e.code == codeChildFailed {
+			e.buildHint = childFailureHint(entrypoint, child.stderr)
+		}
 		return inspection.Envelope{}, e
 	}
 	envelope, decodeErr := inspection.Decode(ctx, bytes.NewReader(child.stdout))
 	if decodeErr != nil {
+		if ended := contextFailure(ctx, decodeErr); ended != nil {
+			return inspection.Envelope{}, ended
+		}
 		var protocol *inspection.ProtocolError
 		code := codeMalformedEnvelope
 		if errors.As(decodeErr, &protocol) && protocol.Code == inspection.CodeUnsupportedSchema {
@@ -303,7 +419,11 @@ func loadGraph(ctx context.Context, deps dependencies, root, entrypoint string) 
 		} else if errors.As(decodeErr, &protocol) && protocol.Code == inspection.CodeInvalidSource {
 			code = codeInvalidSource
 		}
-		return inspection.Envelope{}, &cliError{code: code, message: "inspection adapter returned an invalid envelope", exit: exitFailure}
+		invalid := &cliError{code: code, message: "inspection adapter returned an invalid envelope", exit: exitFailure}
+		if code == codeMalformedEnvelope || code == codeUnsupportedSchema {
+			invalid.buildHint = entrypointHint
+		}
+		return inspection.Envelope{}, invalid
 	}
 	if sourceErr := validateOutputSources(ctx, root, envelope); sourceErr != nil {
 		return inspection.Envelope{}, sourceErr
@@ -314,12 +434,15 @@ func loadGraph(ctx context.Context, deps dependencies, root, entrypoint string) 
 func verifyArtifactIdentity(ctx context.Context, path string, runningIdentity func() (buildidentity.Identity, buildidentity.Source, error), readArtifactIdentity func(context.Context, string) (buildidentity.Identity, error)) *cliError {
 	cliIdentity, _, cliErr := runningIdentity()
 	targetIdentity, targetErr := readArtifactIdentity(ctx, path)
+	if ended := contextFailure(ctx, targetErr); ended != nil && cliErr == nil {
+		return ended
+	}
 	identityErr := buildidentity.Verify(cliIdentity, cliErr, targetIdentity, targetErr)
 	if errors.Is(identityErr, buildidentity.ErrUnavailable) {
 		return &cliError{code: codeVersionUnavailable, message: "Frank CLI and project module identities could not be verified", exit: exitFailure}
 	}
 	if errors.Is(identityErr, buildidentity.ErrMismatch) {
-		return &cliError{code: codeVersionMismatch, message: "Frank CLI and project module identities differ; use the project-pinned go tool frank", exit: exitFailure}
+		return &cliError{code: codeVersionMismatch, message: mismatchMessage(cliIdentity, targetIdentity), exit: exitFailure}
 	}
 	return nil
 }
@@ -327,20 +450,20 @@ func verifyArtifactIdentity(ctx context.Context, path string, runningIdentity fu
 func validateOutputSources(ctx context.Context, root string, envelope inspection.Envelope) *cliError {
 	for _, route := range envelope.Routes {
 		if err := ctx.Err(); err != nil {
-			return &cliError{code: codeChildTimeout, message: "inspection command timed out", cause: err, exit: exitFailure}
+			return contextError(err)
 		}
 		candidate := filepath.Join(root, filepath.FromSlash(route.Source.File))
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err != nil {
-			return &cliError{code: codeInvalidSource, message: "route source does not exist", exit: exitFailure}
+			return routeSourceError(route, "does not exist in the project root")
 		}
 		info, err := os.Stat(resolved)
 		if err != nil || !info.Mode().IsRegular() {
-			return &cliError{code: codeInvalidSource, message: "route source is not a regular file", exit: exitFailure}
+			return routeSourceError(route, "is not a regular file")
 		}
 		relative, err := filepath.Rel(root, resolved)
 		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return &cliError{code: codeInvalidSource, message: "route source is outside project root", exit: exitFailure}
+			return routeSourceError(route, "is outside the project root")
 		}
 	}
 	return nil
@@ -348,13 +471,13 @@ func validateOutputSources(ctx context.Context, root string, envelope inspection
 
 func processFailure(result processResult, err error, fallback cliCode, message string) *cliError {
 	if result.stdoutOverflow {
-		return &cliError{code: codeStdoutOverflow, message: "child stdout exceeded limit", exit: exitFailure}
+		return overflowError(codeStdoutOverflow, stageOf(fallback), "stdout")
 	}
 	if result.stderrOverflow {
-		return &cliError{code: codeStderrOverflow, message: "child stderr exceeded limit", exit: exitFailure}
+		return overflowError(codeStderrOverflow, stageOf(fallback), "stderr")
 	}
 	if result.timedOut {
-		return &cliError{code: codeChildTimeout, message: "inspection command timed out", exit: exitFailure}
+		return timeoutError(stageOf(fallback), result.interrupted, err)
 	}
 	if err != nil || result.exit != 0 {
 		if err == nil {
@@ -379,7 +502,7 @@ func executeProcess(ctx context.Context, name string, args []string, dir string)
 	cmd.Stderr = &errBuf
 	cmd.WaitDelay = 2 * time.Second
 	waitErr := cmd.Run()
-	result := processResult{stdout: outBuf.bytes(), stderr: errBuf.bytes(), stdoutOverflow: outBuf.didOverflow(), stderrOverflow: errBuf.didOverflow(), timedOut: ctx.Err() != nil && waitErr != nil}
+	result := processResult{stdout: outBuf.bytes(), stderr: errBuf.bytes(), stdoutOverflow: outBuf.didOverflow(), stderrOverflow: errBuf.didOverflow(), timedOut: ctx.Err() != nil && waitErr != nil, interrupted: errors.Is(ctx.Err(), context.Canceled)}
 	if cmd.ProcessState != nil {
 		result.exit = cmd.ProcessState.ExitCode()
 	}

@@ -23,40 +23,96 @@ Run "frank help <command>" or "frank <command> -h" for a command's flags.
 In a project, run the pinned tool: go tool frank <command>.
 `
 
+const entrypointHelp = `  package main
+
+  import (
+    "context"
+    "log"
+    "os"
+
+    "example.com/shop/web"
+    "frankgo.dev/frank/inspection"
+  )
+
+  func main() {
+    app, err := web.NewApp()
+    if err != nil {
+      log.Fatal(err)
+    }
+    ctx := context.Background()
+    graph, err := inspection.FromApp(ctx, app, ".")
+    if err != nil {
+      log.Fatal(err)
+    }
+    if err := inspection.Encode(ctx, os.Stdout, graph); err != nil {
+      log.Fatal(err)
+    }
+  }
+`
+
+const graphHelp = `
+The entrypoint:
+  A small program that you write. It builds your app, writes its route graph
+  to stdout and exits. It starts no server and prints nothing else. Frank runs
+  it in the project directory. Here, web.NewApp is your own constructor, the
+  one your server uses: it declares the routes, calls Build and returns the
+  *frank.App. Save this as cmd/inspect/main.go and change the web import:
+
+` + entrypointHelp + `
+  If it fails, run it yourself to read its error. In the project's root
+  directory: go run ./cmd/inspect
+
+JSON fields:
+  schema, framework  The format and its version, not your Frank release.
+  routes             One object per route: method, pattern, name ("" if it has
+                     none), source.file (relative to the project), source.line
+                     and order (declaration order, from 0).
+  diagnostics        Always empty. A graph with problems is an error instead.
+
+Exit status:
+  0  The graph was printed.
+  1  The project, the entrypoint or its output has a problem.
+  2  The command line is wrong.
+  Failures go to stderr as "frank: <code>: <message>", and may add indented
+  lines below. Nothing goes to stdout.
+`
+
 var commandHelp = map[string]string{
 	string(commandInspect): `Usage:
-  frank inspect --project-root <dir> --entrypoint <./package> [--format json]
+  frank inspect [--project-root <dir>] [--entrypoint <./package>] [--format json]
 
 Builds the project's inspection entrypoint and prints its validated route
 graph as canonical frank.inspect/v1 JSON. The CLI and the project must use
 the same Frank version; run the project's pinned tool with go tool frank.
 
 Flags:
-  --project-root <dir>     Project directory. Required.
-  --entrypoint <./package> Project-relative inspection package, such as
-                           ./cmd/inspect. Required.
+  --project-root <dir>     Project directory. Default: the nearest one, here
+                           or above, with a go.mod.
+  --entrypoint <./package> Project-relative inspection package.
+                           Default: ./cmd/inspect.
   --format json            Output format. Only json is supported.
                            Default: json.
 
 Example:
-  go tool frank inspect --project-root . --entrypoint ./cmd/inspect
-`,
+  go tool frank inspect
+` + graphHelp,
 	string(commandRoutes): `Usage:
-  frank routes --project-root <dir> --entrypoint <./package> [--format human|json]
+  frank routes [--project-root <dir>] [--entrypoint <./package>] [--format human|json]
 
 Builds the project's inspection entrypoint and prints its routes: method,
 pattern, name and source location. JSON output is the same frank.inspect/v1
 envelope that inspect prints.
 
 Flags:
-  --project-root <dir>     Project directory. Required.
-  --entrypoint <./package> Project-relative inspection package, such as
-                           ./cmd/inspect. Required.
+  --project-root <dir>     Project directory. Default: the nearest one, here
+                           or above, with a go.mod.
+  --entrypoint <./package> Project-relative inspection package.
+                           Default: ./cmd/inspect.
   --format human|json      Output format. Default: human.
 
 Example:
-  go tool frank routes --project-root . --entrypoint ./cmd/inspect
-`,
+  go tool frank routes
+` + graphHelp,
 	string(commandDev): `Usage:
   frank dev --project-root <dir>
 
@@ -84,7 +140,7 @@ Example:
   frank version
 
 Prints the Frank module identity the CLI was built from, for example:
-  frank module=frankgo.dev/frank version=v0.3.2 source=module
+  frank module=frankgo.dev/frank version=v0.3.3 source=module
 
 It reads only the CLI's own build information: no project, network or files.
 version accepts no flags or arguments.
@@ -115,7 +171,7 @@ func helpRequest(args []string) (text string, ok bool, usage *cliError) {
 
 func runHelp(text string, stdout, stderr io.Writer) int {
 	if _, err := io.WriteString(stdout, text); err != nil {
-		return report(stderr, &cliError{code: codeWriteFailed, message: "cannot write command output", exit: exitFailure})
+		return report(stderr, writeError(err))
 	}
 	return int(exitSuccess)
 }

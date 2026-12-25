@@ -1,0 +1,1 @@
+{"version":3,"file":"my worker (1)-CgJNiWF2.js","sources":["../src/my worker (1).ts"],"sourcesContent":["postMessage(\"odd\")\n"],"names":[],"mappings":"AAAA,YAAY,KAAK"}

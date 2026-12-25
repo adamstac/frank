@@ -1,0 +1,28 @@
+{
+  "_shared-DiEu0FZE.js": {
+    "file": "assets/shared-DiEu0FZE.js",
+    "name": "shared"
+  },
+  "src/own-first.ts": {
+    "file": "assets/own-first-CA1m94OJ.js",
+    "name": "own-first",
+    "src": "src/own-first.ts",
+    "isEntry": true,
+    "imports": [
+      "_shared-DiEu0FZE.js"
+    ]
+  },
+  "src/own-last.ts": {
+    "file": "assets/own-last-CA1m94OJ.js",
+    "name": "own-last",
+    "src": "src/own-last.ts",
+    "isEntry": true,
+    "imports": [
+      "_shared-DiEu0FZE.js"
+    ]
+  },
+  "style.css": {
+    "file": "assets/style-DZlWSU8p.css",
+    "src": "style.css"
+  }
+}

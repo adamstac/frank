@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -173,13 +174,13 @@ func TestInspectionIdentityCleanupFailureRetainsSoleOuterCode(t *testing.T) {
 		t.Fatalf("error=%#v", err)
 	}
 	var stderr bytes.Buffer
-	if exit := report(&stderr, err); exit != 1 || stderr.String() != "frank: version_mismatch: Frank CLI and project module identities differ; use the project-pinned go tool frank\n" {
+	if exit := report(&stderr, err); exit != 1 || stderr.String() != "frank: version_mismatch: Frank CLI version v0 and project version different differ; run go get -tool frankgo.dev/frank/cmd/frank@different, then go tool frank\n" {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
 	var stdout bytes.Buffer
 	stderr.Reset()
 	exit := run(context.Background(), []string{"inspect", "--project-root", t.TempDir(), "--entrypoint", "./inspect"}, &stdout, &stderr, deps)
-	if exit != 1 || stdout.Len() != 0 || stderr.String() != "frank: version_mismatch: Frank CLI and project module identities differ; use the project-pinned go tool frank\n" {
+	if exit != 1 || stdout.Len() != 0 || stderr.String() != "frank: version_mismatch: Frank CLI version v0 and project version different differ; run go get -tool frankgo.dev/frank/cmd/frank@different, then go tool frank\n" {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", exit, stdout.String(), stderr.String())
 	}
 }
@@ -342,7 +343,7 @@ func main(){ b,err:=inspection.Canonical(context.Background(),inspection.Envelop
 	if err == nil || result.exit != 1 || !bytes.Contains(result.stderr, []byte("inspect/main.go:4:9: undefined: missingInspectionSymbol")) {
 		t.Fatalf("expected seeded compiler error, exit=%d err=%v", result.exit, err)
 	}
-	check("broken", 1, "frank: build_failed: inspection adapter build failed\n  --> inspect/main.go:4:9: undefined identifier\n")
+	check("broken", 1, "frank: build_failed: inspection adapter build failed\n  --> inspect/main.go:4:9: undefined identifier\n  run \"go build ./inspect\" in the project root to see the full build error\n")
 	writeAdapter(adapter)
 	check("repaired", 0, "")
 }
@@ -378,7 +379,7 @@ func TestStableFailures(t *testing.T) {
 
 func TestUsageAndMalformedHaveNoOutput(t *testing.T) {
 	root := t.TempDir()
-	for _, args := range [][]string{{"routes"}, {"routes", "--project-root", root, "--entrypoint", "../bad"}, {"routes", "--project-root", root, "--entrypoint", "./x", "arg"}} {
+	for _, args := range [][]string{{"routes", "--nope"}, {"routes", "--project-root", root, "--entrypoint", "../bad"}, {"routes", "--project-root", root, "--entrypoint", "./x", "arg"}} {
 		var out, stderr bytes.Buffer
 		if exit := run(context.Background(), args, &out, &stderr, testDependencies(executeProcess)); exit != 2 || out.Len() != 0 {
 			t.Fatalf("args=%v exit=%d", args, exit)
@@ -496,7 +497,7 @@ func TestDevStrictGrammarAndConfigOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	if exit := run(context.Background(), []string{"dev", "--project-root", root}, &stdout, &stderr, deps); exit != 1 || stderr.String() != "frank: invalid_config: frank.toml is invalid\n" {
+	if exit := run(context.Background(), []string{"dev", "--project-root", root}, &stdout, &stderr, deps); exit != 1 || stderr.String() != "frank: invalid_config: frank.toml is invalid: line 1: unknown setting unknown; dev.server_package is missing or empty; dev.server_origin is missing or empty\n" {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
 }
@@ -589,45 +590,25 @@ func TestProjectPinnedCommandRepeatedCancellationCleansRealDevelopmentChild(t *t
 	if err := os.MkdirAll(privateCache, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	command.Env = append(os.Environ(), "HOME="+privateHome)
+	command.Env = append(append(os.Environ(), "HOME="+privateHome), goCaches(t)...)
 	command.Stdout, command.Stderr = stdout, stderr
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := command.Start(); err != nil {
-		t.Fatal(err)
-	}
-	stopAfterFailure := func() error {
-		_ = command.Process.Signal(os.Interrupt)
-		done := make(chan error, 1)
-		go func() { done <- command.Wait() }()
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(30 * time.Second):
-			return errors.New("command did not stop after test failure")
-		}
-	}
+	session := &devSession{command: command, pidFile: pidFile, cache: privateCache, port: port}
+	session.start(t)
 
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(6 * time.Minute)
 	for {
 		output, readErr := os.ReadFile(stderr.Name())
 		if readErr != nil {
-			t.Fatal(errors.Join(readErr, stopAfterFailure()))
+			t.Fatal(readErr)
 		}
 		if bytes.Contains(output, []byte("frank: ready:")) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("command did not become ready: %q: %v", output, stopAfterFailure())
+			t.Fatalf("command did not become ready: %q", output)
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-	pidBytes, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(errors.Join(err, stopAfterFailure()))
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
-	if err != nil {
-		t.Fatal(errors.Join(err, stopAfterFailure()))
 	}
 	if err := command.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
@@ -635,29 +616,10 @@ func TestProjectPinnedCommandRepeatedCancellationCleansRealDevelopmentChild(t *t
 	for range 19 {
 		_ = command.Process.Signal(os.Interrupt)
 	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("command exit: %v", err)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("command did not stop within bound")
+	if err := session.wait(t); err != nil {
+		t.Fatalf("command exit: %v", err)
 	}
-	if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("owned process group survived: %v", err)
-	}
-	reused, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
-		t.Fatalf("command address not reusable: %v", err)
-	}
-	if err := reused.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if retained, err := filepath.Glob(filepath.Join(privateCache, "frank-dev-*")); err != nil || len(retained) != 0 {
-		t.Fatalf("command retained private build custody: paths=%v error=%v", retained, err)
-	}
+	session.assertNothingLeft(t)
 }
 
 func commandDevFixture(t *testing.T) (root, pidFile string, port int) {
@@ -684,19 +646,33 @@ func main(){ os.WriteFile(os.Getenv("FRANK_COMMAND_SERVER_PID"),[]byte(strconv.I
 	if err := os.WriteFile(filepath.Join(root, "server", "main.go"), []byte(server), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	portListener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
+	const end = "package main\nimport(\"os\";\"time\")\nfunc init(){ time.AfterFunc(5*time.Minute, func(){ os.Exit(87) }) } // ends a server whose test run was stopped\n"
+	if err := os.WriteFile(filepath.Join(root, "server", "end.go"), []byte(end), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	port = portListener.Addr().(*net.TCPAddr).Port
-	if err := portListener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	port = commandPort(t)
 	config := "[dev]\nserver_package = \"./server\"\nserver_origin = \"http://127.0.0.1:" + strconv.Itoa(port) + "\"\n"
 	if err := os.WriteFile(filepath.Join(root, "frank.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return root, pidFile, port
+}
+
+func commandPort(t *testing.T) int {
+	t.Helper()
+	for range 100 {
+		port := 10000 + rand.IntN(10000)
+		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			continue
+		}
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return port
+	}
+	t.Fatal("no free loopback port in 10000-19999")
+	return 0
 }
 
 func assertCommandDevCleanup(t *testing.T, before map[string]bool, port int) {

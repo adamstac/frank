@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -144,4 +148,117 @@ func Example_sharedConstructor() {
 	// GET 206 length=5 body="Hello"
 	// HEAD 200 length=12 body=""
 	// GET 403 length= body="{\"code\":\"forbidden\",\"message\":\"Forbidden\"}\n"
+}
+
+func ExampleNew() {
+	app, err := frank.New()
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	home := func(c *frank.Ctx) error {
+		link, err := app.Path("song.show", map[string]string{"id": "blue moon"})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(c.Response, "<a href=%q>Blue Moon</a>", link)
+		return err
+	}
+	show := func(c *frank.Ctx) error {
+		_, err := fmt.Fprintf(c.Response, "Song: %s", c.Param("id"))
+		return err
+	}
+	if err := errors.Join(
+		app.Get("/{$}", home, frank.Name("home")),
+		app.Get("/songs/{id}", show, frank.Name("song.show")),
+		app.Build(),
+	); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	for _, path := range []string{"/", "/songs/blue%20moon"} {
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		fmt.Println(response.Code, response.Body)
+	}
+
+	// Output:
+	// 200 <a href="/songs/blue%20moon">Blue Moon</a>
+	// 200 Song: blue moon
+}
+
+func ExampleWithErrorHandler() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+	page := template.Must(template.New("error").Parse("<h1>{{.}}</h1>\n"))
+	app, err := frank.New(frank.WithErrorHandler(func(c *frank.Ctx, err error) {
+		logger.ErrorContext(c.Request.Context(), "request failed", "error", err)
+		status, message := http.StatusInternalServerError, "Something went wrong"
+		var failure *frank.Failure
+		if errors.As(err, &failure) && failure.Status >= 400 && failure.Status <= 599 {
+			status, message = failure.Status, failure.Public
+		}
+		c.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
+		c.Response.WriteHeader(status)
+		if err := page.Execute(c.Response, message); err != nil {
+			logger.ErrorContext(c.Request.Context(), "error page not sent", "error", err)
+		}
+	}))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	if err := errors.Join(
+		app.Get("/songs", func(*frank.Ctx) error { return errors.New("open songs.db: disk full") }),
+		app.Get("/songs/{id}", func(*frank.Ctx) error {
+			return &frank.Failure{Status: http.StatusNotFound, Code: "no_song", Public: "No such song"}
+		}),
+		app.Build(),
+	); err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, path := range []string{"/songs", "/songs/7"} {
+		recorder := httptest.NewRecorder()
+		app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		fmt.Print(recorder.Code, " ", recorder.Body)
+	}
+
+	// Output:
+	// level=ERROR msg="request failed" error="open songs.db: disk full"
+	// 500 <h1>Something went wrong</h1>
+	// level=ERROR msg="request failed" error="No such song"
+	// 404 <h1>No such song</h1>
+}
+
+func ExampleApp_Build() {
+	app, err := frank.New()
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	page := func(*frank.Ctx) error { return nil }
+	if err := errors.Join(
+		app.Get("/songs/{id}/edit", page, frank.Name("song")),
+		app.Get("/songs/new/{step}", page, frank.Name("song")),
+	); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	err = app.Build()
+	lineNumbers := regexp.MustCompile(`\.go:\d+`)
+	fmt.Println(lineNumbers.ReplaceAllString(err.Error(), ".go:LINE"))
+
+	// Output:
+	// frank build failed with 2 diagnostics:
+	// example_test.go:LINE: duplicate_name: route name "song" is already used at example_test.go:LINE
+	// example_test.go:LINE: route_conflict: route "GET /songs/new/{step}" conflicts with route "GET /songs/{id}/edit" at example_test.go:LINE; both match some paths and neither is more specific
 }

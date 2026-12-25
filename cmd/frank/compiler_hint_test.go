@@ -86,9 +86,16 @@ func TestCompilerHint(t *testing.T) {
 
 func TestCompilerHintFailurePrecedence(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "main.go"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"main.go", "inspect/main.go"} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	const advice = "  run \"go build ./inspect\" in the project root to see the full build error\n"
 	const diagnostic = "main.go:2:4: undefined: privateSymbol"
 	const buildFailure = "frank: build_failed: inspection adapter build failed\n"
 	failing := func(result processResult) processRunner {
@@ -110,12 +117,12 @@ func TestCompilerHintFailurePrecedence(t *testing.T) {
 		result processResult
 		want   string
 	}{
-		{"nonzero exit", processResult{exit: 1}, buildFailure + "  --> main.go:2:4: undefined identifier\n"},
-		{"launch failure", processResult{}, buildFailure},
-		{"signal", processResult{exit: -1}, buildFailure},
-		{"timeout", processResult{exit: 1, timedOut: true}, "frank: child_timeout: inspection command timed out\n"},
-		{"stderr overflow", processResult{exit: 1, stderrOverflow: true}, "frank: stderr_overflow: child stderr exceeded limit\n"},
-		{"stdout overflow", processResult{exit: 1, stdoutOverflow: true}, "frank: stdout_overflow: child stdout exceeded limit\n"},
+		{"nonzero exit", processResult{exit: 1}, buildFailure + "  --> main.go:2:4: undefined identifier\n" + advice},
+		{"launch failure", processResult{}, buildFailure + advice},
+		{"signal", processResult{exit: -1}, buildFailure + advice},
+		{"timeout", processResult{exit: 1, timedOut: true}, "frank: child_timeout: the command reached its limit of 30 seconds while building the entrypoint; run go build on it once to fill the build cache, then try again\n"},
+		{"stderr overflow", processResult{exit: 1, stderrOverflow: true}, "frank: stderr_overflow: go build wrote more than 4 MiB to stderr; run go build on the entrypoint to read it\n"},
+		{"stdout overflow", processResult{exit: 1, stdoutOverflow: true}, "frank: stdout_overflow: go build wrote more than 4 MiB to stdout; run go build on the entrypoint to read it\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check(t.Context(), t, testDependencies(failing(tc.result)), tc.want)
@@ -151,6 +158,6 @@ func TestCompilerHintFailurePrecedence(t *testing.T) {
 		check(t.Context(), t, deps, "frank: version_unavailable: Frank CLI and project module identities could not be verified\n")
 	})
 	t.Run("runtime", func(t *testing.T) {
-		check(t.Context(), t, testDependencies(afterBuild), "frank: child_failed: inspection adapter failed\n")
+		check(t.Context(), t, testDependencies(afterBuild), "frank: child_failed: inspection adapter failed\n  run \"go run ./inspect\" in the project root to see its own error\n")
 	})
 }

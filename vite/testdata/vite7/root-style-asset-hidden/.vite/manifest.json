@@ -1,0 +1,21 @@
+{
+  "src/plain.ts": {
+    "file": "assets/plain-C6BBz62t.js",
+    "name": "plain",
+    "src": "src/plain.ts",
+    "isEntry": true
+  },
+  "src/urlonly.ts": {
+    "file": "assets/urlonly-oHX0tydK.js",
+    "name": "urlonly",
+    "src": "src/urlonly.ts",
+    "isEntry": true,
+    "assets": [
+      "assets/style-2c7Oc0B8.css"
+    ]
+  },
+  "style.css": {
+    "file": "assets/style-2c7Oc0B8.css",
+    "src": "style.css"
+  }
+}

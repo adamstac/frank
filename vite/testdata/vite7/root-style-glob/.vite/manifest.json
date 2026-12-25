@@ -1,0 +1,21 @@
+{
+  "src/glob.ts": {
+    "file": "assets/glob-BZ4fnRNd.js",
+    "name": "glob",
+    "src": "src/glob.ts",
+    "isEntry": true,
+    "css": [
+      "assets/glob-C3Sjaq2D.css"
+    ]
+  },
+  "src/plain.ts": {
+    "file": "assets/plain-C6BBz62t.js",
+    "name": "plain",
+    "src": "src/plain.ts",
+    "isEntry": true
+  },
+  "style.css": {
+    "file": "assets/style-ByVu_ZQm.css",
+    "src": "style.css"
+  }
+}

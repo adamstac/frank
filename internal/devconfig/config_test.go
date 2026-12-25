@@ -119,7 +119,7 @@ func TestLoadRejectsPathsAndSymlinkEscapes(t *testing.T) {
 
 func TestLoadRejectsOrigins(t *testing.T) {
 	root := project(t)
-	for _, origin := range []string{"https://127.0.0.1:8080", "HTTP://127.0.0.1:8080", "http://localhost:8080", "http://0.0.0.0:8080", "http://[::1]:8080", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:08080", "http://user@127.0.0.1:8080", "http://127.0.0.1:8080/x", "http://127.0.0.1:8080?x", "http://127.0.0.1:8080#x", "http://127.0.0.1:8080evil"} {
+	for _, origin := range []string{"https://127.0.0.1:8080", "HTTP://127.0.0.1:8080", "http://localhost:8080", "http://0.0.0.0:8080", "http://[::1]:8080", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:08080", "http://user@127.0.0.1:8080", "http://127.0.0.1:8080/x", "http://127.0.0.1:8080?x", "http://127.0.0.1:8080#x", "http://127.0.0.1:8080#", "http://127.0.0.1:8080/#", "http://127.0.0.1:8080?", "http://127.0.0.1:8080evil"} {
 		writeConfig(t, root, strings.Replace(validConfig, "http://127.0.0.1:8080/", origin, 1))
 		if _, err := Load(root); err == nil {
 			t.Errorf("origin %q accepted", origin)

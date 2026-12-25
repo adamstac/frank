@@ -10,9 +10,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"html/template"
 	"io"
 	"io/fs"
+	"log"
 	"log/slog"
 	"maps"
 	"net"
@@ -27,6 +27,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	"frankgo.dev/frank"
 	"frankgo.dev/frank/inspection"
@@ -430,56 +431,6 @@ func TestGroupMiddlewareIsCapturedAtDeclaration(t *testing.T) {
 	if err := zero.Get("/x", ok); code(err) != string(frank.StateInvalid) {
 		t.Fatalf("zero-value group Get: %v", err)
 	}
-}
-
-func ExampleWithErrorHandler() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey {
-				return slog.Attr{}
-			}
-			return a
-		},
-	}))
-	page := template.Must(template.New("error").Parse("<h1>{{.}}</h1>\n"))
-	app, err := frank.New(frank.WithErrorHandler(func(c *frank.Ctx, err error) {
-		logger.ErrorContext(c.Request.Context(), "request failed", "error", err)
-		status, message := http.StatusInternalServerError, "Something went wrong"
-		var failure *frank.Failure
-		if errors.As(err, &failure) && failure.Status >= 400 && failure.Status <= 599 {
-			status, message = failure.Status, failure.Public
-		}
-		c.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
-		c.Response.WriteHeader(status)
-		if err := page.Execute(c.Response, message); err != nil {
-			logger.ErrorContext(c.Request.Context(), "error page not sent", "error", err)
-		}
-	}))
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	if err := errors.Join(
-		app.Get("/songs", func(*frank.Ctx) error { return errors.New("open songs.db: disk full") }),
-		app.Get("/songs/{id}", func(*frank.Ctx) error {
-			return &frank.Failure{Status: http.StatusNotFound, Code: "no_song", Public: "No such song"}
-		}),
-		app.Build(),
-	); err != nil {
-		fmt.Println(err)
-		return
-	}
-	for _, path := range []string{"/songs", "/songs/7"} {
-		recorder := httptest.NewRecorder()
-		app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
-		fmt.Print(recorder.Code, " ", recorder.Body)
-	}
-
-	// Output:
-	// level=ERROR msg="request failed" error="open songs.db: disk full"
-	// 500 <h1>Something went wrong</h1>
-	// level=ERROR msg="request failed" error="No such song"
-	// 404 <h1>No such song</h1>
 }
 
 var errPrivate = errors.New("private-cause")
@@ -897,7 +848,7 @@ func TestAbandonedStartsWithErrorHandler(t *testing.T) {
 func TestAbandonedStartsWithoutErrorHandler(t *testing.T) {
 	for _, tc := range abandonedStarts {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, want := rawResponse(t, tc.wrap(oneRoute(t, tc.handler)), http.MethodGet, "/"), tc.prefix+emptyOK; got != want {
+			if got, want := rawResponse(t, tc.wrap(oneRoute(t, tc.handler)), http.MethodGet, "/"), tc.prefix+unknownHead+unknownBody; got != want {
 				t.Errorf("got %q\nwant %q", got, want)
 			}
 		})
@@ -907,7 +858,7 @@ func TestAbandonedStartsWithoutErrorHandler(t *testing.T) {
 			c.Response.Header().Set("Content-Encoding", "gzip")
 			return errPrivate
 		})
-		want := strings.Replace(unknownHead, "Content-Type", "Content-Encoding: gzip\r\nContent-Type", 1) + unknownBody
+		want := unknownHead + unknownBody
 		if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
 			t.Errorf("got %q\nwant %q", got, want)
 		}
@@ -1394,7 +1345,7 @@ func TestBuildErrorListsDiagnostics(t *testing.T) {
 	at := func(offset int) string { return fmt.Sprintf("frank_test.go:%d", line+offset) }
 	want := "frank build failed with 4 diagnostics:\n" +
 		at(2) + `: duplicate_name: route name "song" is already used at ` + at(1) + "\n" +
-		at(2) + `: route_conflict: route "GET /{y}" conflicts with another pattern` + "\n" +
+		at(2) + `: route_conflict: route "GET /{y}" conflicts with route "GET /{x}" at ` + at(1) + "; both match some paths and neither is more specific\n" +
 		at(3) + `: duplicate_route: route "GET /{x}" is already declared at ` + at(1) + "\n" +
 		at(4) + `: nil_handler: handler for route "POST /{x}" must not be nil`
 	if err := app.Build(); err == nil || err.Error() != want {
@@ -1424,7 +1375,7 @@ func TestBuildErrorLength(t *testing.T) {
 			}
 			want := tc.head
 			for i := range min(tc.total, 10) {
-				want += fmt.Sprintf("\nfrank_test.go:%d: invalid_pattern: pattern \"bad\\n%d\" must be a path-only ServeMux pattern", build.Diagnostics[0].Source.Line, i)
+				want += fmt.Sprintf("\nfrank_test.go:%d: invalid_pattern: pattern \"bad\\n%d\" must be a path-only ServeMux pattern without white space, but has U+000A", build.Diagnostics[0].Source.Line, i)
 			}
 			if got := err.Error(); got != want+tc.tail {
 				t.Fatalf("got:\n%s\nwant:\n%s", got, want+tc.tail)
@@ -1457,8 +1408,8 @@ func TestDeclarationErrorsNameTheFault(t *testing.T) {
 		{app.Get("/x", nil), `nil_handler: handler for route "GET /x" must not be nil`},
 		{group.Get("/x", nil), `nil_handler: handler for route "GET /api/x" must not be nil`},
 		{app.Handle("BAD METHOD", "/x", ok), `invalid_method: method "BAD METHOD" for pattern "/x" must be an RFC 9110 token`},
-		{app.Get("bad", ok), `invalid_pattern: pattern "bad" must be a path-only ServeMux pattern`},
-		{group.Get("/{", ok), `invalid_pattern: pattern "/api/{" must be a path-only ServeMux pattern`},
+		{app.Get("bad", ok), `invalid_pattern: pattern "bad" must begin with a slash`},
+		{group.Get("/{", ok), `invalid_pattern: pattern "/api/{" has a malformed wildcard; use a whole segment such as {id}, or {path...} or {$} at the end, and name each one with a different Go identifier`},
 		{group.Get("items", ok), `invalid_pattern: pattern "items" in group "/api" must begin with a slash`},
 		{app.Get("/x", ok, frank.RouteMiddleware(nil)), `nil_middleware: middleware for route "GET /x" must not be nil`},
 		{app.Get("/x", ok, nil), `invalid_state: option for route "GET /x" must not be nil`},
@@ -1485,5 +1436,783 @@ func TestDeclarationErrorsNameTheFault(t *testing.T) {
 	unknown := &frank.DiagnosticError{Diagnostic: frank.Diagnostic{Code: "code", Message: "message"}}
 	if got := unknown.Error(); got != "code: message" {
 		t.Errorf("no source: %q", got)
+	}
+}
+
+func TestPathValues(t *testing.T) {
+	app, _ := frank.New()
+	for _, pattern := range []string{
+		"/middle/{v}/end", "/last/{v}", "/two/{v}/{w}", "/files/{v...}", "/{v...}", "/posts/{v}", "/posts/about",
+	} {
+		if err := app.Get(pattern, func(c *frank.Ctx) error {
+			return json.NewEncoder(c.Response).Encode([]string{pattern, c.Param("v"), c.Param("w")})
+		}, frank.Name(pattern)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		pattern string
+		values  []string
+	}{
+		{"/middle/{v}/end", []string{"", ".", "..", "/"}},
+		{"/last/{v}", []string{"", ".", "..", "/"}},
+		{"/files/{v...}", []string{".", "..", "./a", "../a", "a/.", "a/..", "a/./b", "a/../b", "/..", "../", "a//../b"}},
+		{"/{v...}", []string{".", "..", "a/../b", "../a", "/", "//", "/a", "/a/b", "//a", "/images/x.png"}},
+	} {
+		for _, value := range tc.values {
+			if link, err := app.Path(tc.pattern, map[string]string{"v": value}); code(err) != "reverse_value_mismatch" || link != "" {
+				t.Errorf("%s with %q: got %q, %v, want reverse_value_mismatch", tc.pattern, value, link, err)
+			}
+		}
+	}
+	for _, value := range []string{"", ".", "..", "/"} {
+		for _, values := range []map[string]string{{"v": value, "w": "x"}, {"v": "x", "w": value}} {
+			if link, err := app.Path("/two/{v}/{w}", values); code(err) != "reverse_value_mismatch" || link != "" {
+				t.Errorf("/two/{v}/{w} with %q: got %q, %v, want reverse_value_mismatch", values, link, err)
+			}
+		}
+	}
+
+	server := httptest.NewServer(app)
+	defer server.Close()
+
+	accept := func(pattern string, values map[string]string, want string, reached ...string) {
+		t.Helper()
+		link, err := app.Path(pattern, values)
+		if err != nil || link != want || strings.HasPrefix(link, "//") {
+			t.Errorf("%s with %q: got %q, %v, want %q", pattern, values, link, err, want)
+			return
+		}
+		response, err := server.Client().Get(server.URL + link)
+		if err != nil {
+			t.Errorf("get %q: %v", link, err)
+			return
+		}
+		body, err := io.ReadAll(response.Body)
+		if closeErr := response.Body.Close(); err != nil || closeErr != nil {
+			t.Errorf("read %q: %v, %v", link, err, closeErr)
+			return
+		}
+		var got []string
+		if err := json.Unmarshal(body, &got); err != nil || !slices.Equal(got, reached) {
+			t.Errorf("%q reached %q, want %q", link, body, reached)
+		}
+	}
+
+	for value, escaped := range map[string]string{
+		"a": "a", "a b": "a%20b", " ": "%20", "\t": "%09", "a\nb": "a%0Ab", "\r\n": "%0D%0A", "\x00": "%00",
+		"...": "...", "....": "....", ".a": ".a", "a.": "a.", "..a": "..a", ". ": ".%20", "a..b": "a..b",
+		"%": "%25", "%2F": "%252F", "%2e%2e": "%252e%252e", "100%": "100%25", "a+b": "a+b",
+		"?": "%3F", "a?b=c": "a%3Fb=c", "#": "%23", "a#b": "a%23b", ";": "%3B", "a;b=c": "a%3Bb=c", "a&b": "a&b",
+		"\\": "%5C", "..\\a": "..%5Ca", "\\\\a": "%5C%5Ca", ":": ":", "a:b": "a:b", "@": "@", "{v}": "%7Bv%7D",
+		"é": "%C3%A9", "日本": "%E6%97%A5%E6%9C%AC", "🎵": "%F0%9F%8E%B5", "\u00a0": "%C2%A0", "\u2028": "%E2%80%A8",
+		"．．": "%EF%BC%8E%EF%BC%8E", "／": "%EF%BC%8F", "\"<>'": "%22%3C%3E%27",
+	} {
+		v := map[string]string{"v": value}
+		accept("/middle/{v}/end", v, "/middle/"+escaped+"/end", "/middle/{v}/end", value, "")
+		accept("/last/{v}", v, "/last/"+escaped, "/last/{v}", value, "")
+		accept("/two/{v}/{w}", map[string]string{"v": value, "w": "x"}, "/two/"+escaped+"/x", "/two/{v}/{w}", value, "x")
+		accept("/two/{v}/{w}", map[string]string{"v": "x", "w": value}, "/two/x/"+escaped, "/two/{v}/{w}", "x", value)
+		accept("/files/{v...}", v, "/files/"+escaped, "/files/{v...}", value, "")
+		accept("/files/{v...}", map[string]string{"v": "x/" + value + "/y"}, "/files/x/"+escaped+"/y", "/files/{v...}", "x/"+value+"/y", "")
+		accept("/{v...}", v, "/"+escaped, "/{v...}", value, "")
+	}
+	for value, escaped := range map[string]string{
+		"a/b": "a%2Fb", "/a": "%2Fa", "a/": "a%2F", "//": "%2F%2F", "../a": "..%2Fa", "/..": "%2F..",
+	} {
+		v := map[string]string{"v": value}
+		accept("/middle/{v}/end", v, "/middle/"+escaped+"/end", "/middle/{v}/end", value, "")
+		accept("/last/{v}", v, "/last/"+escaped, "/last/{v}", value, "")
+	}
+	for _, tc := range []struct{ pattern, value, link, route, reached string }{
+		{"/files/{v...}", "", "/files/", "/files/{v...}", ""},
+		{"/files/{v...}", "a/", "/files/a/", "/files/{v...}", "a/"},
+		{"/{v...}", "", "/", "/{v...}", ""},
+		{"/{v...}", "a/b/", "/a/b/", "/{v...}", "a/b/"},
+
+		{"/files/{v...}", "/", "/files//", "/files/{v...}", ""},
+		{"/files/{v...}", "/images/x.png", "/files//images/x.png", "/files/{v...}", "images/x.png"},
+		{"/files/{v...}", "a//b", "/files/a//b", "/files/{v...}", "a/b"},
+		{"/files/{v...}", "a//", "/files/a//", "/files/{v...}", "a/"},
+		{"/{v...}", "a//b", "/a//b", "/{v...}", "a/b"},
+
+		{"/posts/{v}", "about", "/posts/about", "/posts/about", ""},
+		{"/{v...}", "posts/about", "/posts/about", "/posts/about", ""},
+	} {
+		accept(tc.pattern, map[string]string{"v": tc.value}, tc.link, tc.route, tc.reached, "")
+	}
+}
+
+func TestWhiteSpaceInPatternsAndPrefixes(t *testing.T) {
+	app, _ := frank.New()
+	group, err := app.Group("/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := func(text string, space rune) {
+		t.Helper()
+		_, _, line, _ := runtime.Caller(0)
+		routeErr := app.Get(text, ok)
+		groupedErr := group.Get(text, ok)
+		_, prefixErr := app.Group(text)
+		pattern := fmt.Sprintf("invalid_pattern: pattern %q must be a path-only ServeMux pattern without white space, but has U+%04X", text, space)
+		prefix := fmt.Sprintf("invalid_group_prefix: group prefix %q must be a static path without trailing slash or white space, but has U+%04X", text, space)
+		for i, tc := range []struct {
+			err  error
+			want string
+		}{{routeErr, pattern}, {groupedErr, pattern}, {prefixErr, prefix}} {
+			if want := fmt.Sprintf("frank_test.go:%d: %s", line+1+i, tc.want); tc.err == nil || tc.err.Error() != want {
+				t.Errorf("got  %v\nwant %s", tc.err, want)
+			}
+		}
+	}
+	for r := range unicode.MaxRune + 1 {
+		if unicode.Is(unicode.White_Space, r) {
+			refused("/a"+string(r)+"b", r)
+			refused(string(r)+"/a", r)
+			refused("/a"+string(r), r)
+		}
+	}
+	refused("/a\u00a0b c", '\u00a0')
+
+	app, _ = frank.New()
+	for _, text := range []string{"/a\u200bb", "/a%C2%A0b", "/a%20b"} {
+		if err := app.Get(text, ok); err != nil {
+			t.Errorf("pattern %q: %v", text, err)
+		}
+		group, err := app.Group("/api" + text)
+		if err != nil {
+			t.Errorf("prefix %q: %v", "/api"+text, err)
+			continue
+		}
+		if err := group.Get("/x", ok); err != nil {
+			t.Errorf("group %q: %v", "/api"+text, err)
+		}
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/a%E2%80%8Bb", "/a%C2%A0b", "/a%20b", "/api/a%E2%80%8Bb/x", "/api/a%C2%A0b/x", "/api/a%20b/x"} {
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+		if response.Body.String() != "ok" {
+			t.Errorf("%s: %d %q", path, response.Code, response.Body)
+		}
+	}
+}
+
+func TestRouteConflictNamesTheOtherRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		patterns []string
+		conflict int
+		with     int
+	}{
+		{"overlap", []string{"/a/b/{y}", "/a/{x}/b"}, 1, 0},
+		{"first of three", []string{"/a/b/{y}", "/other", "/a/{x}/b"}, 2, 0},
+		{"second of three", []string{"/other", "/a/b/{y}", "/a/{x}/b"}, 2, 1},
+		{"same shape", []string{"/other", "/{x}", "/{y}"}, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, err := frank.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, line, _ := runtime.Caller(0)
+			declare := []func(string) error{
+				func(p string) error { return app.Get(p, ok) },
+				func(p string) error { return app.Get(p, ok) },
+				func(p string) error { return app.Get(p, ok) },
+			}
+			for i, pattern := range tc.patterns {
+				if err := declare[i](pattern); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var build *frank.BuildError
+			if err := app.Build(); !errors.As(err, &build) || len(build.Diagnostics) != 1 {
+				t.Fatalf("Build = %v, want one diagnostic", err)
+			}
+			got := build.Diagnostics[0]
+			want := fmt.Sprintf(`route "GET %s" conflicts with route "GET %s" at frank_test.go:%d; both match some paths and neither is more specific`,
+				tc.patterns[tc.conflict], tc.patterns[tc.with], line+2+tc.with)
+			if got.Code != string(frank.DiagnosticRouteConflict) || got.Message != want {
+				t.Fatalf("got  %s: %s\nwant %s", got.Code, got.Message, want)
+			}
+		})
+	}
+}
+
+func TestRouteConflictSkipsRejectedRoutes(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range []string{"/{a}/x/{b}", "/{a}/{b}/y", "/z/{b}/y", "/z/x/{c}"} {
+		if err := app.Get(pattern, ok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var build *frank.BuildError
+	if err := app.Build(); !errors.As(err, &build) || len(build.Diagnostics) != 2 {
+		t.Fatalf("Build = %v, want two diagnostics", err)
+	}
+	for _, d := range build.Diagnostics {
+		if strings.Contains(d.Message, `with route "GET /{a}/{b}/y"`) {
+			t.Errorf("names a route that was never registered: %s", d.Message)
+		}
+	}
+}
+
+func stateError(t *testing.T, err error, code frank.StateCode) string {
+	t.Helper()
+	var state *frank.StateError
+	if !errors.As(err, &state) || state.Code != string(code) {
+		t.Fatalf("got %v, want a StateError with code %s", err, code)
+	}
+	return state.Message
+}
+
+func namedRoutes(t *testing.T) *frank.App {
+	t.Helper()
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pattern, name := range map[string]string{
+		"/records/{id}":                   "record.show",
+		"/users/{id}":                     "user.show",
+		"/songs":                          "Songs",
+		"/files/{owner}/{path...}":        "files",
+		"/orgs/{org}/{repo}/issues/{num}": "issue",
+		"/unnamed":                        "",
+	} {
+		if err := app.Get(pattern, ok, frank.Name(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+func TestUnknownRouteNameSuggestsDeclaredNames(t *testing.T) {
+	app := namedRoutes(t)
+	for name, want := range map[string]string{
+		"":                 `a route name is required`,
+		"nope":             `no route is named "nope"; use a name declared with frank.Name, including any group prefix`,
+		"ow":               `no route is named "ow"; use a name declared with frank.Name, including any group prefix`,
+		"how":              `no route is named "how"; did you mean "record.show" or "user.show"?`,
+		"record":           `no route is named "record"; did you mean "record.show"?`,
+		"record.show.html": `no route is named "record.show.html"; use a name declared with frank.Name, including any group prefix`,
+		"songs":            `no route is named "songs"; did you mean "Songs"?`,
+		"Record.Show":      `no route is named "Record.Show"; did you mean "record.show"?`,
+		"show":             `no route is named "show"; did you mean "record.show" or "user.show"?`,
+	} {
+		_, err := app.Path(name, nil)
+		if got := stateError(t, err, frank.StateUnknownRouteName); got != want {
+			t.Errorf("Path(%q)\ngot  %s\nwant %s", name, got, want)
+		}
+	}
+}
+
+func TestUnknownRouteNameNeverShortensSuggestions(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"d.show", "b.show", "a.show", "c.show", "show.x", "ab"} {
+		if err := app.Get("/"+name, ok, frank.Name(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"show":  `no route is named "show"; 4 route names end in ".show", such as "a.show"; use the full name, including any group prefix`,
+		".show": `no route is named ".show"; use a name declared with frank.Name, including any group prefix`,
+		"xabx":  `no route is named "xabx"; use a name declared with frank.Name, including any group prefix`,
+	} {
+		_, err := app.Path(name, nil)
+		if got := stateError(t, err, frank.StateUnknownRouteName); got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	}
+}
+
+func TestReverseValueMismatchNamesKeysOnly(t *testing.T) {
+	app := namedRoutes(t)
+	const secret = "visitor-secret"
+	for _, tc := range []struct {
+		route  string
+		values map[string]string
+		want   string
+	}{
+		{"record.show", nil, `values for route "record.show" must match the wildcards in "/records/{id}": missing "id"`},
+		{"record.show", map[string]string{"ID": secret}, `values for route "record.show" must match the wildcards in "/records/{id}": missing "id"; unexpected "ID"`},
+		{"record.show", map[string]string{"id": ""}, `values for route "record.show" must match the wildcards in "/records/{id}": empty "id"`},
+		{"record.show", map[string]string{"id": secret + "\xff"}, `values for route "record.show" must match the wildcards in "/records/{id}": not valid UTF-8 "id"`},
+		{"record.show", map[string]string{"id": secret, "b": secret, "a": secret}, `values for route "record.show" must match the wildcards in "/records/{id}": unexpected "a", "b"`},
+		{"issue", map[string]string{"x": secret}, `values for route "issue" must match the wildcards in "/orgs/{org}/{repo}/issues/{num}": missing "num", "org", "repo"; unexpected "x"`},
+		{"files", map[string]string{"owner": "", "path": secret + "\xff"}, `values for route "files" must match the wildcards in "/files/{owner}/{path...}": empty "owner"; not valid UTF-8 "path"`},
+		{"Songs", map[string]string{"id": secret}, `values for route "Songs" must match the wildcards in "/songs": unexpected "id"`},
+	} {
+		_, err := app.Path(tc.route, tc.values)
+		got := stateError(t, err, frank.StateReverseValueMismatch)
+		if got != tc.want {
+			t.Errorf("got  %s\nwant %s", got, tc.want)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error shows a value: %v", err)
+		}
+	}
+	if path, err := app.Path("files", map[string]string{"owner": "o", "path": ""}); err != nil || path != "/files/o/" {
+		t.Errorf("empty catch-all: %q, %v", path, err)
+	}
+}
+
+func TestFrozenGraphNamesTheDeclaration(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := app.Group("/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Build(); err != nil {
+		t.Fatal(err)
+	}
+	_, groupErr := app.Group("/late")
+	pass := func(next http.Handler) http.Handler { return next }
+	for declared, err := range map[string]error{
+		`route "GET /x"`:              app.Get("/x", ok),
+		`route "POST /api/x"`:         group.Post("/x", ok),
+		`group "/late"`:               groupErr,
+		`app middleware`:              app.Use(pass),
+		`middleware for group "/api"`: group.Use(pass),
+	} {
+		want := "cannot add " + declared + " because the app is already built; call Build last"
+		if got := stateError(t, err, frank.StateGraphFrozen); got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	}
+}
+
+func TestUnusableAppsSayHowToGetOne(t *testing.T) {
+	unbuilt, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing *frank.App
+	zero := &frank.App{}
+	errorOf := func(_ any, err error) error { return err }
+	for _, tc := range []struct {
+		name string
+		err  error
+		code frank.StateCode
+		want string
+	}{
+		{"unbuilt Routes", errorOf(unbuilt.Routes()), frank.StateGraphUnbuilt, "the app is not built; call Build first and check its error"},
+		{"unbuilt Path", errorOf(unbuilt.Path("x", nil)), frank.StateGraphUnbuilt, "the app is not built; call Build first and check its error"},
+		{"nil Build", missing.Build(), frank.StateInvalid, "nil app; create one with frank.New and check its error"},
+		{"zero Build", zero.Build(), frank.StateInvalid, "zero-value app; create one with frank.New"},
+		{"zero Get", zero.Get("/", ok), frank.StateInvalid, "zero-value app; create one with frank.New"},
+		{"zero Use", zero.Use(), frank.StateInvalid, "zero-value app; create one with frank.New"},
+		{"zero Group", errorOf(zero.Group("/x")), frank.StateInvalid, "zero-value app; create one with frank.New"},
+		{"zero Routes", errorOf(zero.Routes()), frank.StateInvalid, "zero-value app; create one with frank.New"},
+		{"zero group Get", (&frank.Group{}).Get("/", ok), frank.StateInvalid, "zero-value group; create one with App.Group and check its error"},
+		{"zero group Use", (&frank.Group{}).Use(), frank.StateInvalid, "zero-value group; create one with App.Group and check its error"},
+	} {
+		if got := stateError(t, tc.err, tc.code); got != tc.want {
+			t.Errorf("%s\ngot  %s\nwant %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestInvalidPatternSaysWhatIsWrong(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := app.Group("/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wildcard = " has a malformed wildcard; use a whole segment such as {id}, or {path...} or {$} at the end, and name each one with a different Go identifier"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{app.Get("GET /songs", ok), `pattern "GET /songs" must not include a method; pass only the path to a method such as Get, or use Handle("GET", "/songs", handler)`},
+		{app.Handle("POST", "POST  /songs", ok), `pattern "POST  /songs" must not include a method; pass only the path to a method such as Get, or use Handle("POST", "/songs", handler)`},
+		{group.Get("DELETE /songs", ok), `pattern "DELETE /songs" must not include a method; pass only the path to a method such as Get, or use Handle("DELETE", "/songs", handler)`},
+		{app.Get("", ok), `pattern "" must begin with a slash`},
+		{app.Get("songs", ok), `pattern "songs" must begin with a slash`},
+		{app.Get("GET songs", ok), `pattern "GET songs" must be a path-only ServeMux pattern without white space, but has U+0020`},
+		{app.Get("/two words", ok), `pattern "/two words" must be a path-only ServeMux pattern without white space, but has U+0020`},
+		{app.Get("/songs?q=1", ok), `pattern "/songs?q=1" must be a path without a query or a fragment`},
+		{app.Get("/a//b", ok), `pattern "/a//b" can never match, because requests use the clean path "/a/b"`},
+		{group.Get("/../b/", ok), `pattern "/api/../b/" can never match, because requests use the clean path "/b/"`},
+		{app.Get("/{user-id}", ok), `pattern "/{user-id}"` + wildcard},
+		{app.Get("/v{id}", ok), `pattern "/v{id}"` + wildcard},
+		{app.Get("/{path...}/x", ok), `pattern "/{path...}/x"` + wildcard},
+		{app.Get("/{id}/{id}", ok), `pattern "/{id}/{id}"` + wildcard},
+		{group.Get("/{", ok), `pattern "/api/{"` + wildcard},
+	} {
+		var declaration *frank.DiagnosticError
+		if !errors.As(tc.err, &declaration) || declaration.Diagnostic.Code != string(frank.DiagnosticInvalidPattern) {
+			t.Errorf("got %v, want invalid_pattern: %s", tc.err, tc.want)
+			continue
+		}
+		if got := declaration.Diagnostic.Message; got != tc.want {
+			t.Errorf("got  %s\nwant %s", got, tc.want)
+		}
+	}
+}
+
+func TestPathErrorsRepeatOnlyShortPlainNames(t *testing.T) {
+	app := namedRoutes(t)
+	long := strings.Repeat("a", 100)
+	const hidden = "no route has that name; use a name declared with frank.Name, including any group prefix"
+	for name, want := range map[string]string{
+		long:                       `no route is named "` + long + `"; use a name declared with frank.Name, including any group prefix`,
+		long + "a":                 hidden,
+		strings.Repeat("a", 1<<20): hidden,
+		"visitor@example":          hidden,
+		"record.show\n":            hidden,
+		"record.show visitor":      hidden,
+		"café":                     hidden,
+	} {
+		_, err := app.Path(name, nil)
+		if got := stateError(t, err, frank.StateUnknownRouteName); got != want {
+			t.Errorf("Path(%.40q)\ngot  %.300s\nwant %.300s", name, got, want)
+		}
+	}
+	const values = `values for route "record.show" must match the wildcards in "/records/{id}": `
+	for _, tc := range []struct {
+		keys []string
+		want string
+	}{
+		{[]string{"a@b"}, "1 unexpected key"},
+		{[]string{"a@b", strings.Repeat("k", 101)}, "2 unexpected keys"},
+		{[]string{"b", "a@b", "a"}, `unexpected "a", "b" and 1 more`},
+		{[]string{"e", "d", "c", "b", "a"}, `unexpected "a", "b", "c", "d", "e"`},
+		{[]string{"g", "f", "e", "d", "c", "b", "a"}, `unexpected "a", "b", "c", "d", "e" and 2 more`},
+	} {
+		given := map[string]string{"id": "1"}
+		for _, key := range tc.keys {
+			given[key] = "x"
+		}
+		_, err := app.Path("record.show", given)
+		if got := stateError(t, err, frank.StateReverseValueMismatch); got != values+tc.want {
+			t.Errorf("got  %.300s\nwant %s", got, values+tc.want)
+		}
+	}
+}
+
+func TestNilMiddlewareResultIsNotCalledAConflict(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := func(http.Handler) http.Handler { return nil }
+	if err := errors.Join(app.Get("/", ok), app.Get("/home", ok, frank.RouteMiddleware(broken))); err != nil {
+		t.Fatal(err)
+	}
+	var build *frank.BuildError
+	if err := app.Build(); !errors.As(err, &build) || len(build.Diagnostics) != 1 {
+		t.Fatalf("Build = %v, want one diagnostic", err)
+	}
+	const want = `middleware 1 of 1 for route "GET /home" returned a nil handler`
+	if got := build.Diagnostics[0]; got.Code != string(frank.DiagnosticNilMiddleware) || got.Message != want {
+		t.Errorf("got  %s: %s\nwant %s", got.Code, got.Message, want)
+	}
+}
+
+func TestMethodInPatternAdviceWorks(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := app.Group("/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wildcard = " has a malformed wildcard; use a whole segment such as {id}, or {path...} or {$} at the end, and name each one with a different Go identifier"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{app.Get("GET /x?q", ok), `pattern "GET /x?q" must not include a method, and pattern "/x?q" must be a path without a query or a fragment`},
+		{app.Get("GET /a b", ok), `pattern "GET /a b" must not include a method, and pattern "/a b" must be a path-only ServeMux pattern without white space, but has U+0020`},
+		{app.Get("GET /a//b", ok), `pattern "GET /a//b" must not include a method, and pattern "/a//b" can never match, because requests use the clean path "/a/b"`},
+		{group.Get("GET /{user-id}", ok), `pattern "GET /{user-id}" must not include a method, and pattern "/api/{user-id}"` + wildcard},
+		{group.Get("GET /x", ok), `pattern "GET /x" must not include a method; pass only the path to a method such as Get, or use Handle("GET", "/x", handler)`},
+	} {
+		var declaration *frank.DiagnosticError
+		if !errors.As(tc.err, &declaration) || declaration.Diagnostic.Code != string(frank.DiagnosticInvalidPattern) || declaration.Diagnostic.Message != tc.want {
+			t.Errorf("got  %v\nwant %s", tc.err, tc.want)
+		}
+	}
+}
+
+func TestRouteSuggestionsNeverHideTheRightName(t *testing.T) {
+	const none = "; use a name declared with frank.Name, including any group prefix"
+	for _, tc := range []struct {
+		declared []string
+		name     string
+		want     string
+	}{
+		{[]string{"venue.show", "order.show", "artist.show", "appraisal.show", "alarm.show"}, "show", `; 5 route names end in ".show", such as "alarm.show"; use the full name, including any group prefix`},
+		{[]string{"venue.show", "order.show", "artist.show"}, "show", `; did you mean "artist.show" or "order.show" or "venue.show"?`},
+		{[]string{"page-a", "page-b", "page-c", "page-d"}, "page", none},
+		{[]string{"page-a", "page-b", "page-c"}, "page", `; did you mean "page-a" or "page-b" or "page-c"?`},
+		{[]string{"shelf"}, "shelf-list", none},
+		{[]string{"shelf"}, "shelves", none},
+		{[]string{"shelf"}, "shelf-a", `; did you mean "shelf"?`},
+		{[]string{"shelf"}, "admin/shelf", `; did you mean "shelf"?`},
+		{[]string{"shelf"}, "shelf/admin", none},
+	} {
+		app, err := frank.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range tc.declared {
+			if err := app.Get("/"+name, ok, frank.Name(name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := app.Build(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = app.Path(tc.name, nil)
+		if got, want := stateError(t, err, frank.StateUnknownRouteName), `no route is named "`+tc.name+`"`+tc.want; got != want {
+			t.Errorf("declared %q\ngot  %s\nwant %s", tc.declared, got, want)
+		}
+	}
+}
+
+func TestRouteConflictBetweenHeadAndGet(t *testing.T) {
+	for _, routes := range [][2][2]string{
+		{{"HEAD", "/x/{a}"}, {"GET", "/x/b"}},
+		{{"GET", "/x/b"}, {"HEAD", "/x/{a}"}},
+	} {
+		app, err := frank.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, route := range routes {
+			if err := app.Handle(route[0], route[1], ok); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var build *frank.BuildError
+		if err := app.Build(); !errors.As(err, &build) || len(build.Diagnostics) != 1 {
+			t.Fatalf("Build = %v, want one diagnostic", err)
+		}
+		got := build.Diagnostics[0]
+		begin := fmt.Sprintf("route %q conflicts with route %q at frank_test.go:", routes[1][0]+" "+routes[1][1], routes[0][0]+" "+routes[0][1])
+		if got.Code != string(frank.DiagnosticRouteConflict) || !strings.HasPrefix(got.Message, begin) || !strings.HasSuffix(got.Message, "; a GET route also answers HEAD, and neither is more specific") {
+			t.Errorf("got %s: %s", got.Code, got.Message)
+		}
+	}
+}
+
+func TestDiagnosticsQuoteUnprintableFileNames(t *testing.T) {
+	for file, shown := range map[string]string{
+		"e\x1b[31mvil.go": `"e\x1b[31mvil.go"`,
+		"a\nb.go":         `"a\nb.go"`,
+		"a\xffb.go":       `"a\xffb.go"`,
+		"my app.go":       "my app.go",
+	} {
+		err := &frank.BuildError{Diagnostics: []frank.Diagnostic{{Code: "code", Message: "text", Source: frank.Source{File: "/nowhere/" + file, Line: 7}}}}
+		if got, want := err.Error(), "frank build failed with 1 diagnostic:\n"+shown+":7: code: text"; got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+	}
+}
+
+func TestReverseNamesValuesThatLeadElsewhere(t *testing.T) {
+	app, err := frank.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(
+		app.Get("/songs/{id}", ok, frank.Name("song")),
+		app.Get("/files/{path...}", ok, frank.Name("file")),
+		app.Get("/{path...}", ok, frank.Name("page")),
+		app.Build(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, pattern, key string
+		values             []string
+	}{
+		{"song", "/songs/{id}", "id", []string{".", "..", "/"}},
+		{"file", "/files/{path...}", "path", []string{".", "..", "../secret", "a/./b", "a/.."}},
+		{"page", "/{path...}", "path", []string{"/secret.example", "/", "a/../b"}},
+	} {
+		want := fmt.Sprintf("values for route %q must match the wildcards in %q: would link to another page %q", tc.name, tc.pattern, tc.key)
+		for _, value := range tc.values {
+			_, err := app.Path(tc.name, map[string]string{tc.key: value})
+			if got := stateError(t, err, frank.StateReverseValueMismatch); got != want {
+				t.Errorf("%s with %q:\ngot  %s\nwant %s", tc.name, value, got, want)
+			}
+		}
+	}
+	for _, tc := range []struct{ name, key, value string }{{"song", "id", "..."}, {"file", "path", "/a//b"}, {"page", "path", "a//b"}} {
+		if _, err := app.Path(tc.name, map[string]string{tc.key: tc.value}); err != nil {
+			t.Errorf("%s with %q: %v", tc.name, tc.value, err)
+		}
+	}
+	_, err = app.Path("file", map[string]string{"path": "/a", "extra": "1"})
+	want := `values for route "file" must match the wildcards in "/files/{path...}": unexpected "extra"`
+	if got := stateError(t, err, frank.StateReverseValueMismatch); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestWhichFailuresAreKnown(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		code, public string
+		known        bool
+	}{
+		{400, "c", "p", true}, {599, "c", "p", true},
+		{399, "c", "p", false}, {600, "c", "p", false}, {302, "c", "p", false}, {0, "c", "p", false},
+		{404, "", "p", false}, {404, "c", "", false},
+	} {
+		t.Run(fmt.Sprintf("%d %q %q", tc.status, tc.code, tc.public), func(t *testing.T) {
+			var logs bytes.Buffer
+			app := oneRoute(t, func(*frank.Ctx) error {
+				return &frank.Failure{Status: tc.status, Code: tc.code, Public: tc.public, Cause: errPrivate}
+			}, frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
+			status, class, body := 500, "unknown", unknownBody
+			if tc.known {
+				status, class, body = tc.status, "known", "{\"code\":\"c\",\"message\":\"p\"}\n"
+			}
+			recorder := httptest.NewRecorder()
+			app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
+			if recorder.Code != status || recorder.Body.String() != body {
+				t.Errorf("got %d %q, want %d %q", recorder.Code, recorder.Body, status, body)
+			}
+			if got := events(t, &logs); len(got) != 1 || got[0]["class"] != class || got[0]["status"] != float64(status) {
+				t.Errorf("events = %v, want one %s with status %d", got, class, status)
+			}
+		})
+	}
+}
+
+func TestHandlerPanicsPassThrough(t *testing.T) {
+	for _, value := range []any{http.ErrAbortHandler, errPrivate, "boom"} {
+		t.Run(fmt.Sprint(value), func(t *testing.T) {
+			var logs bytes.Buffer
+			app := oneRoute(t, func(*frank.Ctx) error { panic(value) },
+				frank.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))),
+				frank.WithErrorHandler(func(*frank.Ctx, error) { t.Error("the error handler ran") }))
+			recorder := httptest.NewRecorder()
+			func() {
+				defer func() {
+					if got := recover(); got != value {
+						t.Errorf("recovered %v, want %v", got, value)
+					}
+				}()
+				app.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
+			}()
+			if logs.Len() != 0 || recorder.Body.Len() != 0 || len(recorder.Header()) != 0 {
+				t.Errorf("logs %q, headers %v, body %q; want none", &logs, recorder.Header(), recorder.Body)
+			}
+		})
+	}
+}
+
+type failingHijacker struct{ http.ResponseWriter }
+
+func (failingHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, errPrivate }
+
+func TestFailedHijackDoesNotStartResponse(t *testing.T) {
+	hijack := func(c *frank.Ctx) error {
+		_, _, err := http.NewResponseController(c.Response).Hijack()
+		if !errors.Is(err, errPrivate) {
+			t.Errorf("Hijack = %v, want the writer's error", err)
+		}
+		return err
+	}
+	for name, tc := range map[string]struct {
+		app    *frank.App
+		status int
+		body   string
+	}{
+		"default":       {oneRoute(t, hijack), http.StatusInternalServerError, unknownBody},
+		"error handler": {oneRoute(t, hijack, frank.WithErrorHandler(sorryHandler)), http.StatusServiceUnavailable, sorryPage},
+	} {
+		recorder := httptest.NewRecorder()
+		tc.app.ServeHTTP(failingHijacker{recorder}, httptest.NewRequest(http.MethodGet, "/", nil))
+		if recorder.Code != tc.status || recorder.Body.String() != tc.body {
+			t.Errorf("%s: got %d %q, want %d %q", name, recorder.Code, recorder.Body, tc.status, tc.body)
+		}
+	}
+}
+
+func TestResponseReachesTheServer(t *testing.T) {
+	app := oneRoute(t, func(c *frank.Ctx) error {
+		control := http.NewResponseController(c.Response)
+		if err := errors.Join(control.SetReadDeadline(time.Time{}), control.SetWriteDeadline(time.Time{})); err != nil {
+			t.Errorf("deadlines: %v", err)
+		}
+		c.Response.WriteHeader(http.StatusCreated)
+		_, err := io.WriteString(c.Response, c.Request.Pattern)
+		return err
+	})
+	want := "HTTP/1.1 201 Created\r\nDate: X\r\nContent-Length: 8\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nGET /{$}"
+	if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+	app = oneRoute(t, func(c *frank.Ctx) error {
+		if n, err := io.WriteString(c.Response, "lost"); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("Write = %d, %v; want the writer's own result", n, err)
+		}
+		return nil
+	})
+	app.ServeHTTP(&failedResponse{header: http.Header{}}, httptest.NewRequest(http.MethodGet, "/", nil))
+}
+
+func TestDefaultLoggerIsSilent(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	oneRoute(t, func(*frank.Ctx) error { return errPrivate }).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if logs.Len() != 0 {
+		t.Errorf("logged %q without WithLogger", &logs)
+	}
+}
+
+func TestAppOptionErrors(t *testing.T) {
+	refuse := func(*frank.App) error { return errPrivate }
+	for name, option := range map[string]frank.Option{"nil option": nil, "nil logger": frank.WithLogger(nil), "failing option": refuse} {
+		app, err := frank.New(option)
+		if app != nil || (code(err) != "invalid_state" && !errors.Is(err, errPrivate)) {
+			t.Errorf("%s: New = %v, %v; want an error", name, app, err)
+		}
+	}
+}
+
+func TestEmptyWriteStartsResponse(t *testing.T) {
+	app := oneRoute(t, func(c *frank.Ctx) error {
+		_, err := c.Response.Write(nil)
+		return errors.Join(err, errPrivate)
+	}, frank.WithErrorHandler(sorryHandler))
+	const want = "HTTP/1.1 200 OK\r\nDate: X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	if got := rawResponse(t, app, http.MethodGet, "/"); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
 	}
 }

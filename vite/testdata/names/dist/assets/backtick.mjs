@@ -1,0 +1,1 @@
+fetch("/assets/deep.wasm")

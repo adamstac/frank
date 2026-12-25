@@ -23,13 +23,13 @@ func TestDevcoordProcessHelper(t *testing.T) {
 	if os.Getenv("FRANK_TEST_HELPER") != "1" {
 		return
 	}
+	time.AfterFunc(5*time.Minute, func() { os.Exit(95) })
 	if os.Getenv("FRANK_EXPECT_NO_LISTENER") != "" {
 		if _, present := os.LookupEnv("FRANK_DEV_LISTENER_FD"); present {
 			os.Exit(92)
 		}
 		port, _ := strconv.Atoi(os.Getenv("FRANK_EXPECT_NO_LISTENER"))
-		found, err := hasSocketPort(port, -1)
-		if err != nil || found {
+		if holdsPort(port) {
 			os.Exit(93)
 		}
 	}
@@ -44,6 +44,9 @@ func TestDevcoordProcessHelper(t *testing.T) {
 	base := args[3]
 	writePID(os.Getenv("FRANK_VITE_PID"), os.Getpid())
 	mode := os.Getenv("FRANK_VITE_MODE")
+	if err := viteOutputMode(mode); err != nil {
+		os.Exit(94)
+	}
 	if mode == "partial-exit" {
 
 		for {
@@ -79,33 +82,6 @@ func TestDevcoordProcessHelper(t *testing.T) {
 		os.Exit(code)
 	}
 	select {}
-}
-
-func hasSocketPort(port, allowedFD int) (bool, error) {
-	entries, err := os.ReadDir("/dev/fd")
-	if err != nil {
-		entries, err = os.ReadDir("/proc/self/fd")
-	}
-	if err != nil {
-		return false, err
-	}
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
-		if err != nil || fd < 3 {
-			continue
-		}
-		if fd == allowedFD {
-			continue
-		}
-		address, err := syscall.Getsockname(fd)
-		if err != nil {
-			continue
-		}
-		if inet, ok := address.(*syscall.SockaddrInet4); ok && inet.Port == port {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func netListen(port int) (net.Listener, error) {
@@ -239,9 +215,8 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 			var temp string
 			o.tempCreated = func(p string) { temp = p }
 			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan *Error, 1)
-			go func() { done <- Run(ctx, o) }()
-			if err := waitReady(o.Stderr, readyLimit); err != nil {
+			done := startRun(t, ctx, cancel, o)
+			if err := waitReady(o.Stderr, done, readyLimit); err != nil {
 				cancel()
 				_ = waitRunResult(t, done, "server exit failed readiness")
 				t.Fatal(err)
@@ -284,9 +259,8 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 			var temp string
 			o.tempCreated = func(p string) { temp = p }
 			ctx, cancel := context.WithCancel(context.Background())
-			done := make(chan *Error, 1)
-			go func() { done <- Run(ctx, o) }()
-			if err := waitReady(o.Stderr, readyLimit); err != nil {
+			done := startRun(t, ctx, cancel, o)
+			if err := waitReady(o.Stderr, done, readyLimit); err != nil {
 				cancel()
 				_ = waitRunResult(t, done, "Vite exit failed readiness")
 				t.Fatal(err)
@@ -328,9 +302,8 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	o, _ := lifecycleOptions(t, root, serverPort, vitePort, "FRANK_VITE_PID="+vitePID)
 	var temp string
 	o.tempCreated = func(path string) { temp = path }
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
-	if err := waitReady(o.Stderr, readyLimit); err != nil {
+	done := startRun(t, ctx, cancel, o)
+	if err := waitReady(o.Stderr, done, readyLimit); err != nil {
 		cancel()
 		_ = waitRunResult(t, done, "leader exit failed readiness")
 		t.Fatal(err)
@@ -368,17 +341,13 @@ func main(){ signal.Ignore(syscall.SIGTERM); os.WriteFile(os.Getenv("FRANK_SERVE
 	o, _ := lifecycleOptions(t, root, serverPort, vitePort, "FRANK_VITE_PID="+vitePID)
 	var temp string
 	o.tempCreated = func(p string) { temp = p }
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
+	done := startRun(t, ctx, cancel, o)
+	if err := waitReady(o.Stderr, done, readyLimit); err != nil {
+		t.Fatal(err)
+	}
 	spid := waitFilePID(t, serverPID)
 	dpid := waitFilePID(t, descendantPID)
 	vpid := waitFilePID(t, vitePID)
-
-	if err := waitReady(o.Stderr, 10*time.Second); err != nil {
-		cancel()
-		_ = waitRunResult(t, done, "ignored TERM readiness failure")
-		t.Fatal(err)
-	}
 	start := time.Now()
 	cancel()
 	if err := waitRunResult(t, done, "ignored TERM and descendant"); err != nil {
@@ -407,16 +376,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	o, _ := lifecycleOptions(t, root, serverPort, vitePort, "FRANK_VITE_PID="+vitePID)
 	var temp string
 	o.tempCreated = func(p string) { temp = p }
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
-	spid := waitFilePID(t, serverPID)
-	vpid := waitFilePID(t, vitePID)
-
-	if err := waitReady(o.Stderr, 10*time.Second); err != nil {
-		cancel()
-		_ = waitRunResult(t, done, "repeated cancellation readiness failure")
+	done := startRun(t, ctx, cancel, o)
+	if err := waitReady(o.Stderr, done, readyLimit); err != nil {
 		t.Fatal(err)
 	}
+	spid := waitFilePID(t, serverPID)
+	vpid := waitFilePID(t, vitePID)
 	for i := 0; i < 20; i++ {
 		cancel()
 	}

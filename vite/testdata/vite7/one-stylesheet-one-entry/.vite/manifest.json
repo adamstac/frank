@@ -1,0 +1,12 @@
+{
+  "src/own-last.ts": {
+    "file": "assets/own-last-CTRsItxr.js",
+    "name": "own-last",
+    "src": "src/own-last.ts",
+    "isEntry": true
+  },
+  "style.css": {
+    "file": "assets/style-COWuKBm_.css",
+    "src": "style.css"
+  }
+}

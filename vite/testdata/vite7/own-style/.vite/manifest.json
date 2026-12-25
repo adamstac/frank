@@ -1,0 +1,18 @@
+{
+  "src/newurl.ts": {
+    "file": "assets/newurl-DEGrdiRw.js",
+    "name": "newurl",
+    "src": "src/newurl.ts",
+    "isEntry": true,
+    "css": [
+      "assets/newurl-DAW7TvUU.css"
+    ],
+    "assets": [
+      "assets/style-B20BHdZo.css"
+    ]
+  },
+  "style.css": {
+    "file": "assets/style-B20BHdZo.css",
+    "src": "style.css"
+  }
+}

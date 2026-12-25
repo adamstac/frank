@@ -1,0 +1,18 @@
+{
+  "src/lazyonly.ts": {
+    "file": "assets/lazyonly-Bh4JtG5f.js",
+    "name": "lazyonly",
+    "src": "src/lazyonly.ts",
+    "isEntry": true
+  },
+  "src/plain.ts": {
+    "file": "assets/plain-BhZos0eH.js",
+    "name": "plain",
+    "src": "src/plain.ts",
+    "isEntry": true
+  },
+  "style.css": {
+    "file": "assets/style-ByVu_ZQm.css",
+    "src": "style.css"
+  }
+}

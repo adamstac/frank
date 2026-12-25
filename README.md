@@ -11,13 +11,15 @@ If you already have a module, skip the first command.
 
 ```sh
 go mod init example.com/songbook
-go get frankgo.dev/frank@v0.3.2
-go get -tool frankgo.dev/frank/cmd/frank@v0.3.2
+go get frankgo.dev/frank@v0.3.3
+go get -tool frankgo.dev/frank/cmd/frank@v0.3.3
 go tool frank version
 ```
 
 Save this as `main.go`. The song title goes into a URL and comes back out
-through the handler. The whole request runs in memory.
+through the handler. It's sent as plain text, because whoever wrote the link
+chose that title and a browser could run it as HTML. The whole request runs in
+memory.
 
 ```go
 package main
@@ -38,6 +40,7 @@ func main() {
 		log.Fatal(err)
 	}
 	song := func(c *frank.Ctx) error {
+		c.Response.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, err := io.WriteString(c.Response, c.Param("title"))
 		return err
 	}

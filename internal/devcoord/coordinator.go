@@ -24,13 +24,16 @@ import (
 )
 
 const (
-	startupLimit = 15 * time.Second
-	buildLimit   = 30 * time.Second
-	requestLimit = 500 * time.Millisecond
-	pollInterval = 50 * time.Millisecond
-	termGrace    = 750 * time.Millisecond
-	killGrace    = 2 * time.Second
-	maxBody      = 1 << 20
+	startupLimit  = time.Minute
+	startupNotice = 10 * time.Second
+	buildLimit    = 5 * time.Minute
+	buildNotice   = 10 * time.Second
+	requestLimit  = 500 * time.Millisecond
+	pollInterval  = 50 * time.Millisecond
+	groupPoll     = 5 * time.Millisecond
+	termGrace     = 750 * time.Millisecond
+	killGrace     = 2 * time.Second
+	maxBody       = 1 << 20
 )
 
 // Code identifies a stable coordinator outcome category.
@@ -91,11 +94,17 @@ type Options struct {
 	afterPreflight       func()
 	afterChildrenStarted func()
 	startupTimeout       time.Duration
+	startupNotice        <-chan time.Time
+	beforeOwnLine        func(string)
+	removeAll            func(string) error
+	temporaryFolders     []string
 	now                  func() time.Time
 	tempCreated          func(string)
 	cleanupHardBound     time.Duration
 	blockReapObservation bool
 	buildReapHardBound   time.Duration
+	buildTimeout         time.Duration
+	buildNoticeAfter     time.Duration
 	blockBuildReap       bool
 	closeTransfer        func(*os.File) error
 	closeAuthoritative   func(*net.TCPListener) error
@@ -104,6 +113,7 @@ type Options struct {
 	beforeViteStart      func(<-chan event)
 	probeDial            func(context.Context, string, string) (net.Conn, error)
 	verifyBuiltIdentity  func(context.Context, string) *Error
+	signalGroup          func(int, bool) error
 
 	viteCommand func(port int, base string) (string, []string)
 }
@@ -129,11 +139,17 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if o.closeAuthoritative == nil {
 		o.closeAuthoritative = (*net.TCPListener).Close
 	}
+	if o.removeAll == nil {
+		o.removeAll = os.RemoveAll
+	}
 	if o.now == nil {
 		o.now = time.Now
 	}
 	if o.verifyBuiltIdentity == nil {
 		o.verifyBuiltIdentity = verifyIdentity
+	}
+	if o.signalGroup == nil {
+		o.signalGroup = signalGroup
 	}
 	addresses := []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(o.Config.ServerPort))}
 	if o.Config.Vite != nil {
@@ -141,7 +157,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: o.Config.ServerPort})
 	if err != nil {
-		return failure(codeAddressInUse, "configured development address is unavailable", err)
+		return listenFailure(addresses[0], err)
 	}
 	listenerOpen := true
 	defer func() {
@@ -155,7 +171,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if o.Config.Vite != nil {
 		l, err := net.Listen("tcp4", addresses[1])
 		if err != nil {
-			return failure(codeAddressInUse, "configured development address is unavailable", err)
+			return listenFailure(addresses[1], err)
 		}
 		if err := l.Close(); err != nil {
 			return failure(codeCleanupFailed, "cannot close Vite preflight listener", err)
@@ -179,9 +195,9 @@ func Run(parent context.Context, o Options) (result *Error) {
 	}
 	env := ownedEnv(os.Environ(), map[string]string{"FRANK_DEV_ADDR": addresses[0], "FRANK_DEV_LISTENER_FD": "3", "FRANK_DEV_VITE_URL": viteURL, "FRANK_DEV_READY_TOKEN": token})
 	viteEnv := withoutEnv(env, "FRANK_DEV_LISTENER_FD")
-	temp, err := outsideTemp(o.Root)
+	temp, err := outsideTemp(o.Root, o.temporaryFolders)
 	if err != nil {
-		return failure(codeBuildFailed, "cannot create private build directory", err)
+		return failure(codeBuildFailed, "cannot create private build directory: "+directoryReason(err), err)
 	}
 	if o.tempCreated != nil {
 		o.tempCreated(temp)
@@ -189,38 +205,44 @@ func Run(parent context.Context, o Options) (result *Error) {
 	removeTemp := true
 	defer func() {
 		if !removeTemp {
-			joinCleanup(&result, errors.New("private build directory retained because a direct child was not confirmed reaped"))
+			reportDirectory(&result, fmt.Sprintf("private build directory %q was kept, because a process that uses it may still run", temp), errors.New("a child was not confirmed ended"))
 			return
 		}
-		if err := os.RemoveAll(temp); err != nil {
-			if result == nil {
-				result = failure(codeCleanupFailed, "cannot remove private build directory", err)
-			} else {
-				joinCleanup(&result, err)
-			}
+		if err := o.removeAll(temp); err != nil {
+			reportDirectory(&result, fmt.Sprintf("cannot remove private build directory %q: %s", temp, systemReason(err)), err)
 		}
 	}()
+	lines, ended := make(chan ownLine, 3), make(chan struct{})
+	defer close(ended)
+	go writeOwnLines(o.Stderr, lines, ended, o.beforeOwnLine)
 	binary := filepath.Join(temp, "server")
-	build := runBuild(parent, o.Root, binary, o.Config.ServerPackage, o.Stdout, o.Stderr, o)
+	build := runBuild(parent, binary, lines, o)
 	if build.err != nil {
-		removeTemp = build.reaped
-		return failure(codeBuildFailed, "server build failed", build.err)
+		removeTemp = build.ended
+		return failure(codeBuildFailed, build.message, build.err)
+	}
+	if programErr := checkProgram(binary, o.Config.ServerPackage); programErr != nil {
+		return programErr
 	}
 	if identityErr := o.verifyBuiltIdentity(parent, binary); identityErr != nil {
+		if parent.Err() != nil {
+			return failure(codeStartFailed, "development startup was cancelled", errors.Join(parent.Err(), identityErr))
+		}
 		return identityErr
 	}
 	events := make(chan event, 16)
 	children := []*child{}
 	transfer, err := listener.File()
 	if err != nil {
-		return failure(codeStartFailed, "server listener could not be transferred", err)
+		return failure(codeStartFailed, "server listener could not be transferred: "+systemReason(err), err)
 	}
 	if o.beforeServerStart != nil {
 		o.beforeServerStart(binary, listener)
 	}
+	serverReady, viteReady := false, o.Config.Vite == nil
 	server, err := start(childServer, binary, nil, o.Root, env, o.Stdout, o.Stderr, events, transfer)
 	if err != nil {
-		result = failure(codeStartFailed, "server could not start", err)
+		result = failure(codeStartFailed, "server could not start: "+startReason("server", err), err)
 		if closeErr := o.closeTransfer(transfer); closeErr != nil {
 			joinCleanup(&result, fmt.Errorf("close server listener transfer after start failure: %w", closeErr))
 		}
@@ -231,7 +253,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 	}
 	if closeErr := o.closeTransfer(transfer); closeErr != nil {
 		if ev, ok := bufferedOutcome(events); ok {
-			result = eventError(ev)
+			result = startupExit(ev, o, serverReady, viteReady)
 			joinCleanup(&result, fmt.Errorf("close server listener transfer: %w", closeErr))
 		} else if parent.Err() != nil {
 			result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
@@ -260,7 +282,12 @@ func Run(parent context.Context, o Options) (result *Error) {
 		}, readiness)
 	}()
 	if o.Config.Vite != nil {
-		args := []string{"exec", "--", "vite", "--host", "127.0.0.1", "--port", strconv.Itoa(o.Config.Vite.Port), "--strictPort", "--base", base}
+		args := []string{"exec", "--no"}
+		if viteMissing(o.Config.Vite.Directory) {
+
+			args = append(args, "--offline", "--cache", filepath.Join(temp, "npm"))
+		}
+		args = append(args, "--", "vite", "--host", "127.0.0.1", "--port", strconv.Itoa(o.Config.Vite.Port), "--strictPort", "--base", base)
 		name := "npm"
 		if o.viteCommand != nil {
 			name, args = o.viteCommand(o.Config.Vite.Port, base)
@@ -268,20 +295,34 @@ func Run(parent context.Context, o Options) (result *Error) {
 		if o.beforeViteStart != nil {
 			o.beforeViteStart(events)
 		}
-		vite, e := start(childVite, name, args, o.Config.Vite.Directory, viteEnv, o.Stdout, o.Stderr, events)
+		viteOut, viteErr, copies, e := relayStreams(o.Stdout, o.Stderr)
+		defer copies.finish()
+		var vite *child
+		if e == nil {
+			vite, e = start(childVite, name, args, o.Config.Vite.Directory, viteEnv, viteOut, viteErr, events)
+		}
+		closeErr := copies.closeWriters()
 		if e != nil {
 			if ev, ok := bufferedOutcome(events); ok {
-				result = eventError(ev)
+				result = startupExit(ev, o, serverReady, viteReady)
 				result.Cause = errors.Join(result.Cause, fmt.Errorf("start Vite: %w", e))
 			} else if parent.Err() != nil {
 				result = failure(codeStartFailed, "development startup was cancelled", errors.Join(parent.Err(), fmt.Errorf("start Vite: %w", e)))
 			} else {
-				result = failure(codeStartFailed, "Vite could not start", e)
+				result = failure(codeStartFailed, "Vite could not start: "+startReason("npm", e), e)
+			}
+			if closeErr != nil {
+				joinCleanup(&result, fmt.Errorf("close Vite output: %w", closeErr))
 			}
 			removeTemp = cleanup(children, events, &result, o)
 			return result
 		}
 		children = append(children, vite)
+		if closeErr != nil {
+			result = failure(codeCleanupFailed, "Vite's output pipe could not be closed", closeErr)
+			removeTemp = cleanup(children, events, &result, o)
+			return result
+		}
 		pollers.Add(1)
 		go func() {
 			defer pollers.Done()
@@ -293,18 +334,23 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if o.afterChildrenStarted != nil {
 		o.afterChildrenStarted()
 	}
-	serverReady, viteReady := false, o.Config.Vite == nil
+	notice := o.startupNotice
+	if notice == nil {
+		timer := time.NewTimer(startupNotice)
+		defer timer.Stop()
+		notice = timer.C
+	}
 	for !serverReady || !viteReady {
 		select {
 		case ev := <-events:
 			observe(ev)
-			result = eventError(ev)
+			result = startupExit(ev, o, serverReady, viteReady)
 			removeTemp = cleanup(children, events, &result, o)
 			return result
 		case <-parent.Done():
 
 			if ev, ok := bufferedOutcome(events); ok {
-				result = eventError(ev)
+				result = startupExit(ev, o, serverReady, viteReady)
 			} else {
 				result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
 			}
@@ -312,33 +358,37 @@ func Run(parent context.Context, o Options) (result *Error) {
 			return result
 		case <-readyCtx.Done():
 			if ev, ok := bufferedOutcome(events); ok {
-				result = eventError(ev)
+				result = startupExit(ev, o, serverReady, viteReady)
 			} else if parent.Err() != nil {
 				result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
 			} else {
-				missing := "server"
-				if serverReady {
-					missing = "Vite"
+				message := unready(o.Config, serverReady, viteReady) + " did not become ready within 1 minute"
+				if !serverReady {
+					message += "; if the server isn't just slow, check that it serves on the listener from devlistener.Adopt and answers /_frank/dev/ready"
 				}
-				result = failure(codeStartupTimeout, missing+" did not become ready", readyCtx.Err())
+				result = failure(codeStartupTimeout, message, readyCtx.Err())
 			}
 			removeTemp = cleanup(children, events, &result, o)
 			return result
+		case <-notice:
+			lines <- ownLine{text: "frank: starting: still waiting for " + unready(o.Config, serverReady, viteReady) + "; startup may take up to 1 minute\n", until: readyCtx.Done()}
 		case service := <-readiness:
+			serverReady = serverReady || service == "server"
+			viteReady = viteReady || service == "vite"
 			if service == "server" {
 				if ev, ok := bufferedOutcome(events); ok {
-					result = eventError(ev)
+					result = startupExit(ev, o, serverReady, viteReady)
 					removeTemp = cleanup(children, events, &result, o)
 					return result
 				}
 				listenerOpen = false
 				closeErr := o.closeAuthoritative(listener)
 				if ev, ok := bufferedOutcome(events); ok {
-					result = eventError(ev)
+					result = startupExit(ev, o, serverReady, viteReady)
 				} else if parent.Err() != nil {
 					result = failure(codeStartFailed, "development startup was cancelled", parent.Err())
 				} else if !o.now().Before(startupDeadline) {
-					result = failure(codeStartupTimeout, "startup deadline elapsed before readiness commit", context.DeadlineExceeded)
+					result = failure(codeStartupTimeout, "startup took longer than 1 minute", context.DeadlineExceeded)
 				} else if closeErr != nil {
 					result = failure(codeCleanupFailed, "authoritative server listener could not be closed", closeErr)
 				}
@@ -350,15 +400,13 @@ func Run(parent context.Context, o Options) (result *Error) {
 					return result
 				}
 			}
-			serverReady = serverReady || service == "server"
-			viteReady = viteReady || service == "vite"
 		}
 	}
 	cancelReady()
 	pollers.Wait()
 
 	if ev, ok := bufferedOutcome(events); ok {
-		result = eventError(ev)
+		result = startupExit(ev, o, serverReady, viteReady)
 		removeTemp = cleanup(children, events, &result, o)
 		return result
 	}
@@ -368,7 +416,7 @@ func Run(parent context.Context, o Options) (result *Error) {
 		return result
 	}
 	if !o.now().Before(startupDeadline) {
-		result = failure(codeStartupTimeout, "startup deadline elapsed before readiness commit", context.DeadlineExceeded)
+		result = failure(codeStartupTimeout, "startup took longer than 1 minute", context.DeadlineExceeded)
 		removeTemp = cleanup(children, events, &result, o)
 		return result
 	}
@@ -376,18 +424,19 @@ func Run(parent context.Context, o Options) (result *Error) {
 	if viteURL != "" {
 		announcement += "; vite " + viteURL
 	}
-	if _, err := o.Stderr.WriteString(announcement + "\n"); err != nil {
-		result = failure(codeStreamFailed, "cannot write coordinator output", err)
-		removeTemp = cleanup(children, events, &result, o)
-		return result
-	}
+	announceFailed := make(chan error, 1)
+	lines <- ownLine{text: announcement + "\n", failed: announceFailed}
 	select {
+	case err := <-announceFailed:
+		result = failure(codeStreamFailed, "cannot write coordinator output", err)
 	case ev := <-events:
 		observe(ev)
 		result = eventError(ev)
 	case <-parent.Done():
 		if ev, ok := bufferedOutcome(events); ok {
 			result = eventError(ev)
+		} else if len(announceFailed) > 0 {
+			result = failure(codeStreamFailed, "cannot write coordinator output", <-announceFailed)
 		}
 	}
 	removeTemp = cleanup(children, events, &result, o)
@@ -411,22 +460,31 @@ func identityFailure(cliIdentity buildidentity.Identity, cliErr error, targetIde
 	return nil
 }
 
-func outsideTemp(root string) (string, error) {
-	candidates := []string{}
-	if cache, err := os.UserCacheDir(); err == nil {
-		candidates = append(candidates, cache)
+var errOnlyInside = errors.New("no temporary directory outside project root")
+
+func outsideTemp(root string, candidates []string) (string, error) {
+	if candidates == nil {
+		if cache, err := os.UserCacheDir(); err == nil {
+			candidates = append(candidates, cache)
+		}
+		candidates = append(candidates, "/tmp", os.TempDir())
 	}
-	candidates = append(candidates, "/tmp", os.TempDir())
+	refused := errOnlyInside
 	for _, base := range candidates {
 		abs, err := filepath.Abs(base)
 		if err != nil {
 			continue
 		}
 		canonicalBase, err := filepath.EvalSymlinks(abs)
-		if err != nil || inside(root, canonicalBase) {
+		if err != nil {
+			refused = err
+			continue
+		}
+		if inside(root, canonicalBase) {
 			continue
 		}
 		if err := os.MkdirAll(canonicalBase, 0o700); err != nil {
+			refused = err
 			continue
 		}
 		d, err := os.MkdirTemp(canonicalBase, "frank-dev-")
@@ -447,8 +505,9 @@ func outsideTemp(root string) (string, error) {
 			}
 			return created, nil
 		}
+		refused = err
 	}
-	return "", errors.New("no temporary directory outside project root")
+	return "", refused
 }
 func inside(root, candidate string) bool {
 	rel, err := filepath.Rel(root, candidate)
@@ -456,70 +515,98 @@ func inside(root, candidate string) bool {
 }
 
 type buildResult struct {
-	err    error
-	reaped bool
+	err     error
+	message string
+	ended   bool
 }
 
-func runBuild(parent context.Context, dir, output, pkg string, stdout, stderr *os.File, o Options) buildResult {
-	ctx, cancel := context.WithTimeout(parent, buildLimit)
+func runBuild(parent context.Context, output string, lines chan<- ownLine, o Options) buildResult {
+	pkg := o.Config.ServerPackage
+	limit, noticeAfter := buildLimit, buildNotice
+	if o.buildTimeout != 0 {
+		limit = o.buildTimeout
+	}
+	if o.buildNoticeAfter != 0 {
+		noticeAfter = o.buildNoticeAfter
+	}
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	cmd := exec.Command("go", "build", "-o", output, pkg)
-	cmd.Dir = dir
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	cmd.Dir = o.Root
+
+	private := filepath.Dir(output)
+	cmd.Env = append(cmd.Environ(), "GOTMPDIR="+private, "TMPDIR="+private)
+	cmd.Stdout = o.Stdout
+	cmd.Stderr = o.Stderr
 	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
-		return buildResult{err: err, reaped: true}
+		return buildResult{err: err, message: "server build could not start: " + startReason("go", err), ended: true}
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	notice := time.NewTimer(noticeAfter)
+	defer notice.Stop()
+	for {
+		select {
+		case err := <-done:
+			if err == nil {
+				return buildResult{ended: true}
+			}
+
+			hard, cancelHard := context.WithTimeout(context.Background(), killGrace)
+			defer cancelHard()
+			endErr := endGroup(hard, cmd.Process.Pid)
+			return buildResult{err: errors.Join(err, endErr), message: buildFailure(err), ended: endErr == nil}
+		case <-ctx.Done():
+			result := stopBuild(cmd, done, ctx.Err(), o)
+			result.message = "server build was interrupted"
+			if parent.Err() == nil {
+				result.message = fmt.Sprintf("server build took longer than %d minutes and was stopped; run go build -o /dev/null %q in the project root once, then start frank dev again", buildLimit/time.Minute, pkg)
+			}
+			return result
+		case <-notice.C:
+			if len(done) == 0 {
+				lines <- ownLine{text: fmt.Sprintf("frank: building: the server build is still running and may take up to %d minutes\n", buildLimit/time.Minute), until: ctx.Done()}
+			}
+		}
+	}
+}
+
+func stopBuild(cmd *exec.Cmd, done <-chan error, cause error, o Options) buildResult {
+
+	_ = signalGroup(cmd.Process.Pid, false)
+
+	time.Sleep(termGrace)
+	bound := o.buildReapHardBound
+	if bound == 0 {
+		bound = killGrace
+	}
+	hard, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	endErr := endGroup(hard, cmd.Process.Pid)
+	if o.blockBuildReap {
+		done = nil
+	}
 	select {
 	case err := <-done:
-		return buildResult{err: err, reaped: true}
-	case <-ctx.Done():
-		termErr := signalGroup(cmd.Process.Pid, false)
-		t := time.NewTimer(termGrace)
-		defer t.Stop()
-		var waitErr error
-		waited := false
-		termWait := (<-chan error)(done)
-		if o.blockBuildReap {
-			termWait = nil
-		}
-		select {
-		case err := <-termWait:
-			waitErr, waited = err, true
-		case <-t.C:
-		}
+		return buildResult{err: errors.Join(cause, err, endErr), ended: endErr == nil}
+	case <-hard.Done():
+		return buildResult{err: errors.Join(cause, errors.New("build reap exceeded hard bound"), endErr)}
+	}
+}
 
-		if waited {
-			<-t.C
-		}
-		killErr := signalGroup(cmd.Process.Pid, true)
-		if isGone(termErr) {
-			termErr = nil
-		}
-		if isGone(killErr) {
-			killErr = nil
-		}
-		if waited {
-			return buildResult{err: errors.Join(ctx.Err(), waitErr, termErr, killErr), reaped: true}
-		}
-		hardBound := o.buildReapHardBound
-		if hardBound == 0 {
-			hardBound = killGrace
-		}
-		hard := time.NewTimer(hardBound)
-		defer hard.Stop()
-		wait := (<-chan error)(done)
-		if o.blockBuildReap {
-			wait = nil
+func endGroup(ctx context.Context, pid int) error {
+	poll := time.NewTicker(groupPoll)
+	defer poll.Stop()
+	for {
+		err := signalGroup(pid, true)
+		if groupEnded(pid, err) {
+			return nil
 		}
 		select {
-		case err := <-wait:
-			return buildResult{err: errors.Join(ctx.Err(), err, termErr, killErr), reaped: true}
-		case <-hard.C:
-			return buildResult{err: errors.Join(ctx.Err(), errors.New("build reap exceeded hard bound"), termErr, killErr), reaped: false}
+		case <-ctx.Done():
+			return errors.Join(errors.New("build process group outlived its hard bound"), err)
+		case <-poll.C:
 		}
 	}
 }
@@ -567,9 +654,7 @@ func observe(ev event) {
 func cleanup(children []*child, events <-chan event, primary **Error, o Options) bool {
 
 	for _, c := range children {
-		if e := signalGroup(c.cmd.Process.Pid, false); e != nil && !isGone(e) {
-			joinCleanup(primary, e)
-		}
+		_ = o.signalGroup(c.cmd.Process.Pid, false)
 	}
 	grace := time.NewTimer(termGrace)
 graceLoop:
@@ -583,10 +668,18 @@ graceLoop:
 			break graceLoop
 		}
 	}
+
+	refused := map[*child]error{}
 	for _, c := range children {
-		if e := signalGroup(c.cmd.Process.Pid, true); e != nil && !isGone(e) {
-			joinCleanup(primary, e)
+		if e := o.signalGroup(c.cmd.Process.Pid, true); e != nil && !isGone(e) {
+			refused[c] = e
 		}
+	}
+	var again <-chan time.Time
+	if len(refused) > 0 {
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		again = ticker.C
 	}
 	hardBound := o.cleanupHardBound
 	if hardBound == 0 {
@@ -599,10 +692,13 @@ graceLoop:
 		for _, c := range children {
 			if !c.reaped {
 				all = false
-				break
+			} else if refused[c] != nil {
+				if e := o.signalGroup(c.cmd.Process.Pid, true); e == nil || isGone(e) {
+					delete(refused, c)
+				}
 			}
 		}
-		if all {
+		if all && len(refused) == 0 {
 			return true
 		}
 		select {
@@ -610,9 +706,17 @@ graceLoop:
 			if !o.blockReapObservation {
 				observe(ev)
 			}
+		case <-again:
 		case <-hard.C:
-			joinCleanup(primary, errors.New("post-KILL reap/stream handling exceeded hard bound"))
-			return false
+			for _, c := range children {
+				if e := refused[c]; e != nil {
+					joinCleanup(primary, e)
+				}
+			}
+			if !all {
+				joinCleanup(primary, errors.New("post-KILL reap/stream handling exceeded hard bound"))
+			}
+			return all
 		}
 	}
 }
@@ -623,6 +727,19 @@ func joinCleanup(primary **Error, err error) {
 		(*primary).Cause = errors.Join((*primary).Cause, err)
 		(*primary).CleanupMessage = "development process cleanup failed"
 	}
+}
+
+func reportDirectory(primary **Error, message string, err error) {
+	if *primary == nil {
+		*primary = failure(codeCleanupFailed, message, err)
+		return
+	}
+	earlier := (*primary).CleanupMessage
+	joinCleanup(primary, err)
+	if earlier != "" {
+		message = earlier + "; " + message
+	}
+	(*primary).CleanupMessage = message
 }
 func eventError(ev event) *Error {
 	code := Code(string(ev.child.name) + "_exited")

@@ -1,0 +1,21 @@
+{
+  "src/lazy.ts": {
+    "file": "assets/lazy-BUVHxrTe.js",
+    "name": "lazy",
+    "src": "src/lazy.ts",
+    "isEntry": true,
+    "css": [
+      "assets/lazy-C3Sjaq2D.css"
+    ]
+  },
+  "src/plain.ts": {
+    "file": "assets/plain-BhZos0eH.js",
+    "name": "plain",
+    "src": "src/plain.ts",
+    "isEntry": true
+  },
+  "style.css": {
+    "file": "assets/style-ByVu_ZQm.css",
+    "src": "style.css"
+  }
+}

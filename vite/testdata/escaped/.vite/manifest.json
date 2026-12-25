@@ -1,0 +1,52 @@
+{
+  "app.ts": {
+    "file": "assets/app 100%.js",
+    "isEntry": true,
+    "imports": [
+      "_menu.js",
+      "_table.js"
+    ],
+    "dynamicImports": [
+      "chart.ts"
+    ],
+    "css": [
+      "assets/sub dir/a+b&%41.css"
+    ],
+    "assets": [
+      "assets/noextension",
+      "assets/data.frankunknown"
+    ]
+  },
+  "_menu.js": {
+    "file": "assets/menu.js",
+    "imports": [
+      "_icons.js"
+    ],
+    "css": [
+      "assets/menu.css"
+    ]
+  },
+  "_icons.js": {
+    "file": "assets/icons.js",
+    "css": [
+      "assets/icons.css"
+    ]
+  },
+  "_table.js": {
+    "file": "assets/table.js",
+    "css": [
+      "assets/table.css"
+    ]
+  },
+  "chart.ts": {
+    "file": "assets/chart.js",
+    "isDynamicEntry": true,
+    "css": [
+      "assets/chart.css"
+    ]
+  },
+  "plain.ts": {
+    "file": "assets/plain.js",
+    "isEntry": true
+  }
+}

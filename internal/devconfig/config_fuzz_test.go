@@ -33,14 +33,14 @@ func FuzzLoad(f *testing.F) {
 		if err != nil {
 			return
 		}
-		origin, port, err := validateOrigin(config.ServerOrigin)
+		origin, port, err := validateOrigin("server", config.ServerOrigin)
 		if err != nil || origin != config.ServerOrigin || port != config.ServerPort {
 			t.Fatalf("server origin %q is not canonical: %v", config.ServerOrigin, err)
 		}
 		if config.Vite == nil {
 			return
 		}
-		origin, port, err = validateOrigin(config.Vite.Origin)
+		origin, port, err = validateOrigin("vite", config.Vite.Origin)
 		if err != nil || origin != config.Vite.Origin || port != config.Vite.Port || port == config.ServerPort {
 			t.Fatalf("vite origin %q is not canonical or shares the server port: %v", config.Vite.Origin, err)
 		}

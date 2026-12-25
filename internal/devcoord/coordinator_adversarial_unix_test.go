@@ -23,20 +23,33 @@ import (
 	"frankgo.dev/frank/internal/devconfig"
 )
 
+const portBlock = 100
+
 var (
 	portsMu   sync.Mutex
-	portsUsed = map[int]bool{}
+	portsLeft []int
+
+	portBlocks []net.Listener
 )
 
 func freePort(t *testing.T) int {
 	t.Helper()
 	portsMu.Lock()
 	defer portsMu.Unlock()
-	for range 500 {
-		p := 20000 + rand.IntN(12000)
-		if portsUsed[p] {
-			continue
+	for range 2000 {
+		if len(portsLeft) == 0 {
+			first := 20000 + portBlock*rand.IntN(12000/portBlock)
+			block, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", first))
+			if err != nil {
+				continue
+			}
+			portBlocks = append(portBlocks, block)
+			for p := first + 1; p < first+portBlock; p++ {
+				portsLeft = append(portsLeft, p)
+			}
 		}
+		p := portsLeft[0]
+		portsLeft = portsLeft[1:]
 		connection, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", p), time.Second)
 		if err == nil {
 			if err := connection.Close(); err != nil {
@@ -44,11 +57,9 @@ func freePort(t *testing.T) int {
 			}
 			continue
 		}
-		if !errors.Is(err, syscall.ECONNREFUSED) {
-			continue
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return p
 		}
-		portsUsed[p] = true
-		return p
 	}
 	t.Fatal("no free loopback port in 20000-31999")
 	return 0
@@ -76,8 +87,14 @@ func helperProject(t *testing.T, source string, env ...string) string {
 	custody := `package main
 import (
  "net/http"
+ "os"
+ "time"
  "frankgo.dev/frank/devlistener"
 )
+func init() {
+ if os.Getenv("FRANK_FIRST_LAUNCH") != "" { os.Exit(86) }
+ time.AfterFunc(5*time.Minute, func() { os.Exit(87) }) // ends a server whose test run was stopped
+}
 func serveCustody(handler http.Handler) { listener, adopted, err := devlistener.Adopt(); if err != nil || !adopted { return }; _ = http.Serve(listener, handler) }
 `
 	if err := os.WriteFile(filepath.Join(root, "server", "custody.go"), []byte(custody), 0o600); err != nil {
@@ -103,8 +120,40 @@ func fixtureOptions(root string, port int) Options {
 		Root:                root,
 		Config:              devconfig.Config{ServerPackage: "./server", ServerOrigin: "http://127.0.0.1:" + strconv.Itoa(port), ServerPort: port},
 		Random:              bytes.NewReader(make([]byte, 48)),
-		verifyBuiltIdentity: func(context.Context, string) *Error { return nil },
+		verifyBuiltIdentity: func(_ context.Context, path string) *Error { return firstLaunch(root, path) },
 	}
+}
+
+func launchOnce(path string) error {
+	command := exec.Command(path)
+	command.Env = append(os.Environ(), "FRANK_FIRST_LAUNCH=1")
+	err := command.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 86 {
+		return fmt.Errorf("the first launch didn't end where it should: %v", err)
+	}
+	return nil
+}
+
+func standIn(t *testing.T, bin, name, script string) {
+	t.Helper()
+	path := filepath.Join(bin, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n[ -z \"$FRANK_FIRST_LAUNCH\" ] || exit 86\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := launchOnce(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func firstLaunch(root, path string) *Error {
+	if _, err := os.Stat(filepath.Join(root, "server", "custody.go")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := launchOnce(path); err != nil {
+		return failure("first_launch_failed", err.Error(), err)
+	}
+	return nil
 }
 
 func outputFiles(t *testing.T) (*os.File, *os.File) {
@@ -232,7 +281,7 @@ func TestRunChildDescriptorTablesContainOnlyIntendedServerFD3(t *testing.T) {
 	t.Setenv("FRANK_VITE_PID", vitePID)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv";"syscall";"frankgo.dev/frank/devlistener")
-func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); port,_:=strconv.Atoi(os.Getenv("FRANK_EXPECT_NO_LISTENER")); entries,err:=os.ReadDir("/dev/fd"); if err!=nil { entries,err=os.ReadDir("/proc/self/fd") }; if err!=nil { os.Exit(39) }; for _,entry:=range entries { fd,e:=strconv.Atoi(entry.Name()); if e!=nil||fd<4 { continue }; if a,e:=syscall.Getsockname(fd); e==nil { if v,ok:=a.(*syscall.SockaddrInet4); ok && v.Port==port { os.Exit(40) } } }; listener,adopted,err:=devlistener.Adopt(); if err!=nil||!adopted { os.Exit(41) }; token:=os.Getenv("FRANK_DEV_READY_TOKEN"); handler:=http.NewServeMux(); handler.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.Serve(listener,handler) }
+func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); port,_:=strconv.Atoi(os.Getenv("FRANK_EXPECT_NO_LISTENER")); for fd:=4; fd<4096; fd++ { if a,e:=syscall.Getsockname(fd); e==nil { if v,ok:=a.(*syscall.SockaddrInet4); ok && v.Port==port { os.Exit(40) } } }; listener,adopted,err:=devlistener.Adopt(); if err!=nil||!adopted { os.Exit(41) }; token:=os.Getenv("FRANK_DEV_READY_TOKEN"); handler:=http.NewServeMux(); handler.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.Serve(listener,handler) }
 `)
 	wrapperDir := t.TempDir()
 	wrapperSource := filepath.Join(wrapperDir, "go-wrapper.go")
@@ -257,9 +306,8 @@ func main(){ port,_:=strconv.Atoi(os.Getenv("FRANK_EXPECT_NO_LISTENER")); entrie
 	o.Stdout, o.Stderr = outputFiles(t)
 	var temp string
 	o.tempCreated = func(path string) { temp = path }
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
-	if readyErr := waitReady(o.Stderr, readyLimit); readyErr != nil {
+	done := startRun(t, ctx, cancel, o)
+	if readyErr := waitReady(o.Stderr, done, readyLimit); readyErr != nil {
 		cancel()
 		_ = waitRunResult(t, done, "descriptor table failed readiness")
 		t.Fatal(readyErr)
@@ -404,9 +452,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 `)
 	bin := t.TempDir()
 	log := filepath.Join(t.TempDir(), "npm-observed")
-	if err := os.WriteFile(filepath.Join(bin, "npm"), []byte("#!/bin/sh\necho called > "+log+"\nexit 99\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	standIn(t, bin, "npm", "echo called > "+log+"\nexit 99\n")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, errout := outputFiles(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -415,9 +461,8 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	o.Stdout, o.Stderr = out, errout
 	var temp string
 	o.tempCreated = func(path string) { temp = path }
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
-	if readyErr := waitReady(errout, readyLimit); readyErr != nil {
+	done := startRun(t, ctx, cancel, o)
+	if readyErr := waitReady(errout, done, readyLimit); readyErr != nil {
 		cancel()
 		_ = waitRunResult(t, done, "raw stream failed readiness")
 		t.Fatal(readyErr)
@@ -574,10 +619,8 @@ func TestRunBuildExactlyOnce(t *testing.T) {
 	bin := t.TempDir()
 	count := filepath.Join(t.TempDir(), "count")
 	leaderPID := filepath.Join(t.TempDir(), "leader.pid")
-	script := "#!/bin/sh\necho $$ > '" + leaderPID + "'\necho x >> '" + count + "'\nexit 7\n"
-	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	script := "echo $$ > '" + leaderPID + "'\necho x >> '" + count + "'\nexit 7\n"
+	standIn(t, bin, "go", script)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	port := freePort(t)
 	o := fixtureOptions(root, port)
@@ -603,9 +646,7 @@ func TestRunBuildExactlyOnce(t *testing.T) {
 func TestRunBuildHardBoundRetainsTempAndNormalReapRemovesIt(t *testing.T) {
 	root := t.TempDir()
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "go"), []byte("#!/bin/sh\nexec sleep 3600\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	standIn(t, bin, "go", "exec sleep 300\n")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	run := func(block bool) (*Error, string) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -646,10 +687,8 @@ func TestRunBuildLeaderAndDescendantEscalate(t *testing.T) {
 	bin := t.TempDir()
 	leaderPIDFile := filepath.Join(t.TempDir(), "leader.pid")
 	descendantPIDFile := filepath.Join(t.TempDir(), "descendant.pid")
-	script := "#!/bin/sh\necho $$ > '" + leaderPIDFile + "'\ntrap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > \"" + descendantPIDFile + "\"; exec sleep 30' &\nwait\n"
-	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	script := "echo $$ > '" + leaderPIDFile + "'\ntrap '' TERM\nsh -c 'trap \"\" TERM; echo $$ > \"" + descendantPIDFile + "\"; exec sleep 30' &\nwait\n"
+	standIn(t, bin, "go", script)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithCancel(context.Background())
 	port := freePort(t)
@@ -657,8 +696,7 @@ func TestRunBuildLeaderAndDescendantEscalate(t *testing.T) {
 	o.Stdout, o.Stderr = outputFiles(t)
 	var temp string
 	o.tempCreated = func(path string) { temp = path }
-	done := make(chan *Error, 1)
-	go func() { done <- Run(ctx, o) }()
+	done := startRun(t, ctx, cancel, o)
 	leaderPID, leaderErr := waitFilePIDBounded(leaderPIDFile, 5*time.Second)
 	descendantPID, descendantErr := waitFilePIDBounded(descendantPIDFile, 5*time.Second)
 	if waitErr := errors.Join(leaderErr, descendantErr); waitErr != nil {

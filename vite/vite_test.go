@@ -87,7 +87,7 @@ func TestDevelopmentTrustedBaseValidationAndEscaping(t *testing.T) {
 }
 
 func TestManifestRejectsInvalidUTF8(t *testing.T) {
-	if _, err := decodeManifest([]byte("{\"entry\":{\"file\":\"assets/main-\xff.js\"}}")); viteCode(err) != CodeInvalidManifest {
+	if _, err := decodeManifest("dist/.vite/manifest.json", []byte("{\"entry\":{\"file\":\"assets/main-\xff.js\"}}")); viteCode(err) != CodeInvalidManifest {
 		t.Fatalf("error=%v", err)
 	}
 }
@@ -98,7 +98,7 @@ func TestProductionEntryResolutionAndCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Entry{Scripts: []string{"/assets/main-A.js"}, Styles: []string{"/assets/entry-A.css", "/assets/shared-A.css", "/assets/common-A.css"}}
+	want := Entry{Scripts: []string{"/assets/main-A.js"}, Styles: []string{"/assets/common-A.css", "/assets/shared-A.css", "/assets/entry-A.css"}}
 	if !reflect.DeepEqual(entry, want) {
 		t.Fatalf("entry=%#v", entry)
 	}

@@ -1,5 +1,43 @@
 // Package inspection defines Frank's versioned graph inspection protocol.
 //
+// # Listing an app's routes
+//
+// Write a small program that builds your app, writes its route graph to
+// standard output and exits. It starts no server and prints nothing else.
+// Here, web.NewApp is your own constructor, the one your server uses: it
+// declares the routes, calls Build and returns the App. Save this as
+// cmd/inspect/main.go and change the web import:
+//
+//	package main
+//
+//	import (
+//		"context"
+//		"log"
+//		"os"
+//
+//		"example.com/shop/web"
+//		"frankgo.dev/frank/inspection"
+//	)
+//
+//	func main() {
+//		app, err := web.NewApp()
+//		if err != nil {
+//			log.Fatal(err)
+//		}
+//		ctx := context.Background()
+//		graph, err := inspection.FromApp(ctx, app, ".")
+//		if err != nil {
+//			log.Fatal(err)
+//		}
+//		if err := inspection.Encode(ctx, os.Stdout, graph); err != nil {
+//			log.Fatal(err)
+//		}
+//	}
+//
+// Then print the routes as a table, or as JSON with inspect:
+//
+//	go tool frank routes --project-root . --entrypoint ./cmd/inspect
+//
 // # Route sources
 //
 // A route's source is the call site that registered it: the file and line of
@@ -54,15 +92,17 @@ type Version string
 type Code string
 
 const (
-	// CodeInvalidState reports a nil dependency or canceled inspection operation.
+	// CodeInvalidState reports a nil context or application, or a canceled
+	// inspection operation.
 	CodeInvalidState Code = "invalid_state"
 	// CodeGraphUnbuilt reports inspection before a successful graph build.
 	CodeGraphUnbuilt Code = "graph_unbuilt"
 	// CodeInvalidSource reports source metadata outside the explicit project root.
 	CodeInvalidSource Code = "invalid_source"
-	// CodeMalformedEnvelope reports an invalid v1 document.
+	// CodeMalformedEnvelope reports an invalid v1 document or a nil reader.
 	CodeMalformedEnvelope Code = "malformed_envelope"
-	// CodeWriteFailed reports failure to emit a validated envelope.
+	// CodeWriteFailed reports failure to emit a validated envelope, or a nil
+	// writer.
 	CodeWriteFailed Code = "write_failed"
 	// CodeUnsupportedSchema reports a schema other than frank.inspect/v1.
 	CodeUnsupportedSchema Code = "unsupported_schema"
@@ -126,11 +166,11 @@ func FromApp(ctx context.Context, app *frank.App, projectRoot string) (Envelope,
 		return Envelope{}, err
 	}
 	if app == nil {
-		return Envelope{}, &ProtocolError{Code: CodeInvalidState, Message: "application is nil"}
+		return Envelope{}, &ProtocolError{Code: CodeInvalidState, Message: "application is nil; pass the *frank.App that your constructor returned, and check its error"}
 	}
 	routes, err := app.Routes()
 	if err != nil {
-		return Envelope{}, &ProtocolError{Code: CodeGraphUnbuilt, Message: "application graph is not built", cause: fmt.Errorf("read application routes: %w", err)}
+		return Envelope{}, &ProtocolError{Code: CodeGraphUnbuilt, Message: "application graph is not built; call Build and check its error before FromApp", cause: fmt.Errorf("read application routes: %w", err)}
 	}
 	root, err := canonicalRoot(ctx, projectRoot)
 	if err != nil {
@@ -141,7 +181,7 @@ func FromApp(ctx context.Context, app *frank.App, projectRoot string) (Envelope,
 		if err := contextErr(ctx); err != nil {
 			return Envelope{}, err
 		}
-		source, sourceErr := normalizeSource(ctx, root, route.Source)
+		source, sourceErr := normalizeSource(ctx, root, route)
 		if sourceErr != nil {
 			return Envelope{}, sourceErr
 		}
@@ -180,34 +220,35 @@ func canonicalRoot(ctx context.Context, root string) (string, error) {
 	}
 	return resolved, nil
 }
-func normalizeSource(ctx context.Context, root string, source frank.Source) (Source, error) {
+func normalizeSource(ctx context.Context, root string, route frank.Route) (Source, error) {
 	if err := contextErr(ctx); err != nil {
 		return Source{}, err
 	}
+	source := route.Source
 	if !filepath.IsAbs(source.File) || source.Line <= 0 {
-		return Source{}, invalidSource("route source must be an absolute existing file with a positive line", nil)
+		return Source{}, invalidSource(sourceMessage(route, "has no absolute source path; build without -trimpath"), nil)
 	}
 	absolute, err := filepath.Abs(source.File)
 	if err != nil {
-		return Source{}, invalidSource("route source is invalid", err)
+		return Source{}, invalidSource(sourceMessage(route, "has a source path that cannot be resolved"), err)
 	}
 	if err := contextErr(ctx); err != nil {
 		return Source{}, err
 	}
 	resolved, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
-		return Source{}, invalidSource("route source does not exist", err)
+		return Source{}, invalidSource(sourceMessage(route, "has a source file that cannot be found; build and inspect where the source is"), err)
 	}
 	if err := contextErr(ctx); err != nil {
 		return Source{}, err
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.Mode().IsRegular() {
-		return Source{}, invalidSource("route source is not a regular file", err)
+		return Source{}, invalidSource(sourceMessage(route, "has a source that is not a regular file"), err)
 	}
 	relative, err := filepath.Rel(root, resolved)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-		return Source{}, invalidSource("route source is outside project root", err)
+		return Source{}, invalidSource(sourceMessage(route, "is declared outside the project root; pass FromApp the same directory as --project-root, and declare the route in a file under it"), err)
 	}
 	return Source{File: filepath.ToSlash(relative), Line: source.Line}, nil
 }
@@ -234,7 +275,11 @@ func Encode(ctx context.Context, w io.Writer, envelope Envelope) error {
 		return err
 	}
 	data = append(data, '\n')
-	if _, err = w.Write(data); err != nil {
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		return &ProtocolError{Code: CodeWriteFailed, Message: "cannot write envelope", cause: fmt.Errorf("write envelope: %w", err)}
 	}
 	return nil
@@ -281,20 +326,22 @@ func Validate(e Envelope) error {
 	}
 	seenRoute, seenName := map[string]bool{}, map[string]bool{}
 	for i, r := range e.Routes {
-		cleanSource := filepath.ToSlash(filepath.Clean(r.Source.File))
-		if !validMethod(r.Method) || !validPattern(r.Pattern) || r.Source.File == "" || filepath.IsAbs(r.Source.File) || strings.Contains(r.Source.File, "\\") || cleanSource != r.Source.File || cleanSource == ".." || strings.HasPrefix(cleanSource, "../") || r.Source.Line <= 0 || r.Order < 0 {
-			return malformed("invalid route")
+		if fault := routeFault(r); fault != "" {
+			return malformed(fmt.Sprintf("route %d, %q, is invalid: %s", i+1, r.Method+" "+r.Pattern, fault))
 		}
 		key := r.Method + " " + r.Pattern
-		if seenRoute[key] || (r.Name != "" && seenName[r.Name]) {
-			return malformed("duplicate route or name")
+		if seenRoute[key] {
+			return malformed(fmt.Sprintf("route %d, %q, is a duplicate", i+1, key))
+		}
+		if r.Name != "" && seenName[r.Name] {
+			return malformed(fmt.Sprintf("route %d, %q, repeats the route name %q", i+1, key, r.Name))
 		}
 		seenRoute[key] = true
 		if r.Name != "" {
 			seenName[r.Name] = true
 		}
 		if i > 0 && routeLess(r, e.Routes[i-1]) {
-			return malformed("routes are not in canonical order")
+			return malformed(fmt.Sprintf("route %d, %q, is out of order; sort routes by pattern, method, name and order", i+1, key))
 		}
 	}
 	return nil

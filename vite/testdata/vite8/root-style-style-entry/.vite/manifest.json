@@ -1,0 +1,17 @@
+{
+  "src/plain.ts": {
+    "file": "assets/plain-BhZos0eH.js",
+    "name": "plain",
+    "src": "src/plain.ts",
+    "isEntry": true
+  },
+  "style.css": {
+    "file": "assets/style-ByVu_ZQm.css",
+    "name": "style",
+    "names": [
+      "style.css"
+    ],
+    "src": "style.css",
+    "isEntry": true
+  }
+}
