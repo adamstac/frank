@@ -1,3 +1,28 @@
+// Command frank inspects and develops Frank applications.
+//
+// Usage:
+//
+//	frank <command> [flags]
+//
+// The commands are:
+//
+//	inspect   print the application's route graph as frank.inspect/v1 JSON
+//	routes    print the route graph as a table, or as JSON
+//	dev       run the development server, and Vite when configured
+//	version   print the CLI's Frank module identity
+//
+// Run "frank help <command>" for a command's flags and an example.
+//
+// The CLI and the project must use the same Frank version. To keep them the
+// same, add the command to your module as a tool:
+//
+//	go get -tool frankgo.dev/frank/cmd/frank
+//
+// Then run the copy that go.mod pins:
+//
+//	go tool frank routes --project-root . --entrypoint ./cmd/inspect
+//
+// frank dev runs on macOS and Linux only.
 package main
 
 import (

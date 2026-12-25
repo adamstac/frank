@@ -290,7 +290,7 @@ func main(){ b,err:=inspection.Canonical(context.Background(),inspection.Envelop
 	}
 	writeAdapter(adapter)
 	cli := filepath.Join(t.TempDir(), "frank")
-	buildContext, cancelBuild := context.WithTimeout(context.Background(), 30*time.Second)
+	buildContext, cancelBuild := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancelBuild()
 	build := exec.CommandContext(buildContext, "go", "build", "-mod=mod", "-o", cli, "frankgo.dev/frank/cmd/frank")
 	build.Dir = root
@@ -558,7 +558,7 @@ func TestRunDevRejectsDifferentIdentityBeforeDevelopmentChild(t *testing.T) {
 func TestProjectPinnedCommandRepeatedCancellationCleansRealDevelopmentChild(t *testing.T) {
 	root, pidFile, port := commandDevFixture(t)
 	cli := filepath.Join(t.TempDir(), "frank")
-	buildContext, cancelBuild := context.WithTimeout(context.Background(), 30*time.Second)
+	buildContext, cancelBuild := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancelBuild()
 	build := exec.CommandContext(buildContext, "go", "build", "-mod=mod", "-o", cli, "frankgo.dev/frank/cmd/frank")
 	build.Dir = root

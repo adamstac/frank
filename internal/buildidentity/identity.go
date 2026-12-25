@@ -160,8 +160,8 @@ func classify(id Identity, settings []debug.BuildSetting) Source {
 	return SourceModule
 }
 
-// Equal applies the exact alpha identity comparison, comparing each checksum
-// only when both corresponding records provide one.
+// Equal reports whether both identities name the same Frank module, version and
+// replacement. It compares each checksum only when both identities have one.
 func Equal(left, right Identity) bool {
 	return left.Path == right.Path && left.Version == right.Version &&
 		(left.Sum == "" || right.Sum == "" || left.Sum == right.Sum) &&

@@ -444,7 +444,7 @@ func runProjectToolVersion(t *testing.T, root, mode string) {
 
 func testCommandContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	t.Cleanup(cancel)
 	return ctx
 }

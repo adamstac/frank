@@ -22,7 +22,7 @@ import (
 
 const maxConfigBytes = 1 << 20
 
-// Config is a validated alpha.3 development configuration.
+// Config is a validated development configuration.
 type Config struct {
 	ServerPackage string
 	ServerOrigin  string

@@ -13,7 +13,7 @@ body:
     id: environment
     attributes:
       label: Go version and OS
-      description: For example `go1.26.5 darwin/arm64`.
+      description: For example `go1.26.12 darwin/arm64`.
     validations:
       required: true
   - type: textarea

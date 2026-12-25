@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,12 +37,15 @@ func freePort(t *testing.T) int {
 		if portsUsed[p] {
 			continue
 		}
-		l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", p))
-		if err != nil {
+		connection, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", p), time.Second)
+		if err == nil {
+			if err := connection.Close(); err != nil {
+				t.Fatal(err)
+			}
 			continue
 		}
-		if err := l.Close(); err != nil {
-			t.Fatal(err)
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			continue
 		}
 		portsUsed[p] = true
 		return p
@@ -50,7 +54,7 @@ func freePort(t *testing.T) int {
 	return 0
 }
 
-func helperProject(t *testing.T, source string) string {
+func helperProject(t *testing.T, source string, env ...string) string {
 	t.Helper()
 	root := t.TempDir()
 
@@ -78,6 +82,18 @@ func serveCustody(handler http.Handler) { listener, adopted, err := devlistener.
 `
 	if err := os.WriteFile(filepath.Join(root, "server", "custody.go"), []byte(custody), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if len(env) > 0 {
+		var fixture strings.Builder
+		fixture.WriteString("package main\nimport \"os\"\nfunc init() {\n")
+		for _, entry := range env {
+			name, value, _ := strings.Cut(entry, "=")
+			fmt.Fprintf(&fixture, "os.Setenv(%q, %q)\n", name, value)
+		}
+		fixture.WriteString("}\n")
+		if err := os.WriteFile(filepath.Join(root, "server", "env.go"), []byte(fixture.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return root
 }
@@ -113,8 +129,10 @@ func outputFiles(t *testing.T) (*os.File, *os.File) {
 }
 
 func TestIdentityGatePrecedesListenerTransferAndServerStart(t *testing.T) {
+	t.Parallel()
 	for _, code := range []Code{codeVersionUnavailable, codeVersionMismatch} {
 		t.Run(string(code), func(t *testing.T) {
+			t.Parallel()
 			root := helperProject(t, "package main\nfunc main() {}\n")
 			port := freePort(t)
 			vitePort := freePort(t)
@@ -137,25 +155,13 @@ func TestIdentityGatePrecedesListenerTransferAndServerStart(t *testing.T) {
 				t.Fatalf("error=%#v", err)
 			}
 			assertTempRemoved(t, temp)
-			listener, listenErr := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
-			if listenErr != nil {
-				t.Fatalf("authoritative listener leaked: %v", listenErr)
-			}
-			if closeErr := listener.Close(); closeErr != nil {
-				t.Fatal(closeErr)
-			}
-			viteListener, listenErr := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(vitePort))
-			if listenErr != nil {
-				t.Fatalf("Vite listener leaked: %v", listenErr)
-			}
-			if closeErr := viteListener.Close(); closeErr != nil {
-				t.Fatal(closeErr)
-			}
+			assertAddressesReusable(t, port, vitePort)
 		})
 	}
 }
 
 func TestIdentityFailureRemainsPrimaryWhenListenerCleanupFails(t *testing.T) {
+	t.Parallel()
 	root := helperProject(t, "package main\nfunc main() {}\n")
 	o := fixtureOptions(root, freePort(t))
 	o.verifyBuiltIdentity = func(context.Context, string) *Error {
@@ -170,6 +176,7 @@ func TestIdentityFailureRemainsPrimaryWhenListenerCleanupFails(t *testing.T) {
 }
 
 func TestBuildFailurePrecedesIdentityVerification(t *testing.T) {
+	t.Parallel()
 	root := helperProject(t, "package main\nfunc broken( {\n")
 	o := fixtureOptions(root, freePort(t))
 	o.Stdout, o.Stderr = outputFiles(t)
@@ -185,12 +192,12 @@ func TestBuildFailurePrecedesIdentityVerification(t *testing.T) {
 }
 
 func TestRunAuthoritativeListenerDeniesCompetingBind(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("os";"strconv")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); os.Exit(19) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	p := freePort(t)
 	o := fixtureOptions(root, p)
 	o.Stdout, o.Stderr = outputFiles(t)
@@ -211,13 +218,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	}
 	waitProcessReaped(t, waitFilePID(t, pidFile))
 	assertTempRemoved(t, temp)
-	reused, reuseErr := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(p))
-	if reuseErr != nil {
-		t.Fatalf("address not reusable: %v", reuseErr)
-	}
-	if err := reused.Close(); err != nil {
-		t.Fatal(err)
-	}
+	assertAddressesReusable(t, p)
 }
 
 func TestRunChildDescriptorTablesContainOnlyIntendedServerFD3(t *testing.T) {
@@ -258,7 +259,7 @@ func main(){ port,_:=strconv.Atoi(os.Getenv("FRANK_EXPECT_NO_LISTENER")); entrie
 	o.tempCreated = func(path string) { temp = path }
 	done := make(chan *Error, 1)
 	go func() { done <- Run(ctx, o) }()
-	if readyErr := waitReady(o.Stderr, 10*time.Second); readyErr != nil {
+	if readyErr := waitReady(o.Stderr, readyLimit); readyErr != nil {
 		cancel()
 		_ = waitRunResult(t, done, "descriptor table failed readiness")
 		t.Fatal(readyErr)
@@ -274,14 +275,13 @@ func main(){ port,_:=strconv.Atoi(os.Getenv("FRANK_EXPECT_NO_LISTENER")); entrie
 }
 
 func TestRunRetainsAuthoritativeListenerAfterChildClosesCustody(t *testing.T) {
+	t.Parallel()
 	closed := filepath.Join(t.TempDir(), "child-closed")
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_CHILD_CLOSED", closed)
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("os";"strconv";"time";"frankgo.dev/frank/devlistener")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); listener, adopted, err := devlistener.Adopt(); if err != nil || !adopted { os.Exit(20) }; if listener.Close() != nil { os.Exit(21) }; os.WriteFile(os.Getenv("FRANK_CHILD_CLOSED"),[]byte("closed"),0600); time.Sleep(time.Hour) }
-`)
+`, "FRANK_CHILD_CLOSED="+closed, "FRANK_SERVER_PID="+pidFile)
 	p := freePort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -321,22 +321,16 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	}
 	waitProcessReaped(t, waitFilePID(t, pidFile))
 	assertTempRemoved(t, temp)
-	reused, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(p))
-	if err != nil {
-		t.Fatalf("address not reusable after terminal cleanup: %v", err)
-	}
-	if err := reused.Close(); err != nil {
-		t.Fatal(err)
-	}
+	assertAddressesReusable(t, p)
 }
 
 func TestRunTransferCloseFailurePreservesCancellation(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("os";"strconv";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); time.Sleep(time.Hour) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	port := freePort(t)
@@ -369,12 +363,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunAuthoritativeCloseFailurePreservesCancellation(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	port := freePort(t)
@@ -423,7 +417,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	o.tempCreated = func(path string) { temp = path }
 	done := make(chan *Error, 1)
 	go func() { done <- Run(ctx, o) }()
-	if readyErr := waitReady(errout, 15*time.Second); readyErr != nil {
+	if readyErr := waitReady(errout, readyLimit); readyErr != nil {
 		cancel()
 		_ = waitRunResult(t, done, "raw stream failed readiness")
 		t.Fatal(readyErr)
@@ -446,12 +440,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunFinalDeadlineRaceIsTimeout(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,r *http.Request){w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	port := freePort(t)
 	o := fixtureOptions(root, port)
 	o.Stdout, o.Stderr = outputFiles(t)
@@ -476,12 +470,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunPendingStartupParentCancellationIsNotTimeout(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("os";"strconv";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); time.Sleep(time.Hour) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	ctx, cancel := context.WithCancel(context.Background())
 	port := freePort(t)
 	o := fixtureOptions(root, port)
@@ -507,6 +501,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunRetainsTempUntilDirectChildReapConfirmed(t *testing.T) {
+	t.Parallel()
 	root := helperProject(t, `package main
 import "time"
 func main(){ time.Sleep(time.Hour) }
@@ -544,12 +539,12 @@ func main(){ time.Sleep(time.Hour) }
 }
 
 func TestRunReadinessDiagnosticWriteFailureIsStable(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,r *http.Request){w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	readOnly, err := os.Open(filepath.Join(root, "go.mod"))
 	if err != nil {
 		t.Fatal(err)

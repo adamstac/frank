@@ -43,7 +43,7 @@ import (
 	"frankgo.dev/frank"
 )
 
-// AssetPattern is Frank's alpha.2 application-owned asset route. Production
+// AssetPattern is the route pattern to register [Assets.Handler] at. Production
 // assets must be served at this root path; see the package documentation.
 const AssetPattern = "/assets/{path...}"
 

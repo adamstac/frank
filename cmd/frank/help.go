@@ -16,6 +16,7 @@ Commands:
   inspect   Print the application's route graph as frank.inspect/v1 JSON.
   routes    Print the route graph as a table, or as JSON.
   dev       Run the development server, and Vite when configured.
+            Runs on macOS and Linux only.
   version   Print the CLI's Frank module identity.
 
 Run "frank help <command>" or "frank <command> -h" for a command's flags.
@@ -62,6 +63,7 @@ Example:
 Reads <dir>/frank.toml, builds and starts the server package and, when
 [dev.vite] is configured, runs Vite with npm exec in that directory. Prints
 "frank: ready: ..." once everything answers. Interrupt (Ctrl-C) stops it all.
+Runs on macOS and Linux only.
 
 Flags:
   --project-root <dir>     Project directory containing frank.toml. Required.
@@ -82,7 +84,7 @@ Example:
   frank version
 
 Prints the Frank module identity the CLI was built from, for example:
-  frank module=frankgo.dev/frank version=v0.3.1 source=module
+  frank module=frankgo.dev/frank version=v0.3.2 source=module
 
 It reads only the CLI's own build information: no project, network or files.
 version accepts no flags or arguments.

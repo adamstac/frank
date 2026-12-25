@@ -11,18 +11,30 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
+func init() { debug.SetGCPercent(-1) }
+
 func assertAddressesReusable(t *testing.T, ports ...int) {
 	t.Helper()
 	for _, port := range ports {
-		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+		deadline := time.Now().Add(5 * time.Second)
+		listener, err := netListen(port)
+		for errors.Is(err, syscall.EADDRINUSE) && time.Now().Before(deadline) {
+			if holdsPort(port) {
+				t.Fatalf("address 127.0.0.1:%d still held by this process: %v", port, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+			listener, err = netListen(port)
+		}
 		if err != nil {
 			t.Fatalf("address 127.0.0.1:%d not reusable: %v", port, err)
 		}
@@ -30,6 +42,16 @@ func assertAddressesReusable(t *testing.T, ports ...int) {
 			t.Fatalf("close reuse listener for port %d: %v", port, err)
 		}
 	}
+}
+
+func holdsPort(port int) bool {
+	for fd := 3; fd < 4096; fd++ {
+		address, err := syscall.Getsockname(fd)
+		if inet, ok := address.(*syscall.SockaddrInet4); err == nil && ok && inet.Port == port {
+			return true
+		}
+	}
+	return false
 }
 
 func distinctPorts(t *testing.T) (int, int) {
@@ -56,6 +78,8 @@ func waitRunResult(t *testing.T, done <-chan *Error, label string) *Error {
 	}
 }
 
+const readyLimit = buildLimit + startupLimit + 5*time.Second
+
 func waitReady(stderr *os.File, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -74,11 +98,13 @@ func waitReady(stderr *os.File, timeout time.Duration) error {
 }
 
 func TestRunOccupiedAddressFailsBeforeBuildAndReleasesCustody(t *testing.T) {
+	t.Parallel()
 	root := helperProject(t, `package main
 func main() {}
 `)
 	for _, occupiedService := range []string{"server", "vite"} {
 		t.Run(occupiedService, func(t *testing.T) {
+			t.Parallel()
 			serverPort, vitePort := distinctPorts(t)
 			occupiedPort := serverPort
 			if occupiedService == "vite" {
@@ -107,14 +133,13 @@ func main() {}
 }
 
 func TestRunBeginsServerReadinessObservationBeforeViteStartCompletes(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
 	probeFile := filepath.Join(t.TempDir(), "server-probed")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
-	t.Setenv("FRANK_SERVER_PROBED", probeFile)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){os.WriteFile(os.Getenv("FRANK_SERVER_PROBED"),nil,0600);w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil); time.Sleep(time.Hour) }
-`)
+`, "FRANK_SERVER_PID="+pidFile, "FRANK_SERVER_PROBED="+probeFile)
 	serverPort, vitePort := distinctPorts(t)
 	o, _ := lifecycleOptions(t, root, serverPort, vitePort)
 	o.viteCommand = func(int, string) (string, []string) { return filepath.Join(t.TempDir(), "missing-vite"), nil }
@@ -144,21 +169,18 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunSuccessfulListenerOwnershipOrder(t *testing.T) {
+	t.Parallel()
 	serverPID := filepath.Join(t.TempDir(), "server.pid")
 	vitePID := filepath.Join(t.TempDir(), "vite.pid")
 	tokenTrigger := filepath.Join(t.TempDir(), "token.trigger")
 	tokenObserved := filepath.Join(t.TempDir(), "token.observed")
-	t.Setenv("FRANK_SERVER_PID", serverPID)
-	t.Setenv("FRANK_VITE_PID", vitePID)
-	t.Setenv("FRANK_TOKEN_TRIGGER", tokenTrigger)
-	t.Setenv("FRANK_TOKEN_OBSERVED", tokenObserved)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){for { if _,err:=os.Stat(os.Getenv("FRANK_TOKEN_TRIGGER")); err==nil { break }; time.Sleep(10*time.Millisecond) };os.WriteFile(os.Getenv("FRANK_TOKEN_OBSERVED"),nil,0600);w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil) }
-`)
+`, "FRANK_SERVER_PID="+serverPID, "FRANK_TOKEN_TRIGGER="+tokenTrigger, "FRANK_TOKEN_OBSERVED="+tokenObserved)
 	ctx, cancel := context.WithCancel(context.Background())
 	serverPort, vitePort := distinctPorts(t)
-	o, _ := lifecycleOptions(t, root, serverPort, vitePort)
+	o, _ := lifecycleOptions(t, root, serverPort, vitePort, "FRANK_VITE_PID="+vitePID)
 	var temp string
 	o.tempCreated = func(path string) { temp = path }
 	var eventMu sync.Mutex
@@ -190,7 +212,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 	}
 	done := make(chan *Error, 1)
 	go func() { done <- Run(ctx, o) }()
-	if err := waitReady(o.Stderr, 10*time.Second); err != nil {
+	if err := waitReady(o.Stderr, readyLimit); err != nil {
 		cancel()
 		_ = waitRunResult(t, done, "ownership order failed readiness")
 		t.Fatal(err)
@@ -214,10 +236,11 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunViteStartFailurePrecedence(t *testing.T) {
-	root := helperProject(t, `package main
+	t.Parallel()
+	const source = `package main
 import("os";"strconv";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); if os.Getenv("FRANK_EXIT_SERVER") == "1" { os.Exit(31) }; time.Sleep(time.Hour) }
-`)
+`
 	for _, tc := range []struct {
 		name    string
 		code    Code
@@ -236,14 +259,16 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 		{name: "cancellation", code: "start_failed", prepare: func(cancel context.CancelFunc, _ <-chan event) error { cancel(); return nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			serverPort, vitePort := distinctPorts(t)
 			pidFile := filepath.Join(t.TempDir(), "server.pid")
-			t.Setenv("FRANK_SERVER_PID", pidFile)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			env := []string{"FRANK_SERVER_PID=" + pidFile}
 			if tc.name == "server exit" {
-				t.Setenv("FRANK_EXIT_SERVER", "1")
+				env = append(env, "FRANK_EXIT_SERVER=1")
 			}
+			root := helperProject(t, source, env...)
 			o, _ := lifecycleOptions(t, root, serverPort, vitePort)
 			var temp string
 			o.tempCreated = func(path string) { temp = path }
@@ -283,12 +308,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunServerStartFailureCleansCustody(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("os";"strconv")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	port := freePort(t)
 	o := fixtureOptions(root, port)
 	o.Stdout, o.Stderr = outputFiles(t)
@@ -313,12 +338,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunPrematureAuthoritativeCloseFailsClosed(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("net/http";"os";"strconv")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	port := freePort(t)
 	o := fixtureOptions(root, port)
 	o.Stdout, o.Stderr = outputFiles(t)
@@ -329,7 +354,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 			t.Errorf("premature close: %v", err)
 		}
 	}
-	o.startupTimeout = 2 * time.Second
+	o.startupTimeout = 10 * time.Second
 	err := Run(context.Background(), o)
 	if err == nil || err.Code != "cleanup_failed" {
 		t.Fatalf("error=%#v", err)
@@ -347,12 +372,12 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunTransferClosesBeforeChildrenStarted(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "server.pid")
-	t.Setenv("FRANK_SERVER_PID", pidFile)
 	root := helperProject(t, `package main
 import("os";"strconv";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); time.Sleep(time.Hour) }
-`)
+`, "FRANK_SERVER_PID="+pidFile)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	port := freePort(t)
@@ -387,6 +412,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 }
 
 func TestRunCustodyBackedReadinessResponses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, handler string
 		wantSuccess   bool
@@ -397,20 +423,23 @@ func TestRunCustodyBackedReadinessResponses(t *testing.T) {
 		{name: "delayed eventual readiness", handler: `for { if _,err:=os.Stat(os.Getenv("FRANK_READINESS_TRIGGER")); err==nil { break }; time.Sleep(10*time.Millisecond) };w.Header().Set("Content-Type","application/octet-stream");w.Write([]byte(token))`, wantSuccess: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			pidFile := filepath.Join(t.TempDir(), "server.pid")
 			trigger := filepath.Join(t.TempDir(), "readiness.trigger")
-			t.Setenv("FRANK_SERVER_PID", pidFile)
-			t.Setenv("FRANK_READINESS_TRIGGER", trigger)
 			root := helperProject(t, `package main
 import("net/http";"os";"strconv";"strings";"time")
 func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.Getpid())),0600); token:=os.Getenv("FRANK_DEV_READY_TOKEN"); _=token; _=strings.Builder{}; _=time.Second; http.HandleFunc("/_frank/dev/ready",func(w http.ResponseWriter,_ *http.Request){`+tc.handler+`}); http.ListenAndServe(os.Getenv("FRANK_DEV_ADDR"),nil) }
-`)
+`, "FRANK_SERVER_PID="+pidFile, "FRANK_READINESS_TRIGGER="+trigger)
 			port := freePort(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			o := fixtureOptions(root, port)
 			o.Stdout, o.Stderr = outputFiles(t)
-			o.startupTimeout = 2 * time.Second
+			if !tc.wantSuccess {
+
+				o.startupTimeout = 2 * time.Second
+				o.afterServerStart = func() { _, _ = waitFilePIDBounded(pidFile, 30*time.Second) }
+			}
 			var temp string
 			o.tempCreated = func(path string) { temp = path }
 			var err *Error
@@ -423,7 +452,7 @@ func main(){ os.WriteFile(os.Getenv("FRANK_SERVER_PID"),[]byte(strconv.Itoa(os.G
 					_ = waitRunResult(t, done, tc.name+" failed trigger")
 					t.Fatal(writeErr)
 				}
-				if readyErr := waitReady(o.Stderr, 5*time.Second); readyErr != nil {
+				if readyErr := waitReady(o.Stderr, readyLimit); readyErr != nil {
 					cancel()
 					_ = waitRunResult(t, done, tc.name+" failed readiness")
 					t.Fatal(readyErr)

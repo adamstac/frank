@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,6 +26,7 @@ func TestAdoptMarkerAbsentDoesNotTouchFD3(t *testing.T) {
 }
 
 func TestAdoptMarkerAbsentEnvironmentFallbackMatrixDoesNotTouchLiveFD3(t *testing.T) {
+	t.Parallel()
 	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -44,26 +46,29 @@ func TestAdoptMarkerAbsentEnvironmentFallbackMatrixDoesNotTouchLiveFD3(t *testin
 		}
 	})
 
-	for _, tc := range []struct {
+	cases := []struct {
 		name string
 		env  []string
 	}{
 		{name: "no Frank variables"},
 		{name: "stale companions", env: []string{"FRANK_DEV_READY_TOKEN=stale", "FRANK_DEV_VITE_URL=stale"}},
 		{name: "manual address", env: []string{"FRANK_DEV_ADDR=127.0.0.1:8080"}},
-	} {
+	}
+	results := make([]<-chan error, len(cases))
+	for i, tc := range cases {
+		results[i] = startAdoptProcess("absent", tc.env, file)
+	}
+	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestAdoptProcess$")
-			cmd.Env = append(withoutCustodyEnv(os.Environ()), append(tc.env, "FRANK_ADOPT_HELPER=absent")...)
-			cmd.ExtraFiles = []*os.File{file}
-			if output, runErr := cmd.CombinedOutput(); runErr != nil {
-				t.Fatalf("run error=%v output=%q", runErr, output)
+			if err := <-results[i]; err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
 }
 
 func TestAdoptSubprocessContracts(t *testing.T) {
+	t.Parallel()
 	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -80,6 +85,25 @@ func TestAdoptSubprocessContracts(t *testing.T) {
 	t.Cleanup(func() {
 		if err := tcpFile.Close(); err != nil {
 			t.Errorf("close TCP transfer fixture: %v", err)
+		}
+	})
+
+	usable, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := usable.Close(); err != nil {
+			t.Errorf("close usable-listener fixture: %v", err)
+		}
+	})
+	usableFile, err := usable.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := usableFile.Close(); err != nil {
+			t.Errorf("close usable-listener transfer fixture: %v", err)
 		}
 	})
 
@@ -205,7 +229,7 @@ func TestAdoptSubprocessContracts(t *testing.T) {
 		ok            bool
 		prevalidation bool
 	}{
-		{name: "exact success and usable copy", file: tcpFile, env: custodyEnv(tcp.Addr().String()), ok: true},
+		{name: "exact success and usable copy", file: usableFile, env: custodyEnv(usable.Addr().String()), ok: true},
 		{name: "missing descriptor", env: custodyEnv(tcp.Addr().String())},
 		{name: "regular file", file: regular, env: custodyEnv(tcp.Addr().String())},
 		{name: "Unix wrong family", file: unixFile, env: custodyEnv(tcp.Addr().String())},
@@ -224,28 +248,48 @@ func TestAdoptSubprocessContracts(t *testing.T) {
 		{name: "token empty", file: tcpFile, env: replaceEnv(custodyEnv(tcp.Addr().String()), "FRANK_DEV_READY_TOKEN", ""), prevalidation: true},
 		{name: "token malformed", file: tcpFile, env: replaceEnv(custodyEnv(tcp.Addr().String()), "FRANK_DEV_READY_TOKEN", "not-a-token"), prevalidation: true},
 	}
-	for _, tc := range cases {
+	results := make([]<-chan error, len(cases))
+	for i, tc := range cases {
+		mode := "failure"
+		if tc.ok {
+			mode = "success"
+		} else if tc.prevalidation {
+			mode = "prevalidation"
+		}
+		results[i] = startAdoptProcess(mode, tc.env, tc.file)
+	}
+	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestAdoptProcess$")
-			mode := "failure"
-			if tc.ok {
-				mode = "success"
-			} else if tc.prevalidation {
-				mode = "prevalidation"
-			}
-			cmd.Env = append(withoutCustodyEnv(os.Environ()), append(tc.env, "FRANK_ADOPT_HELPER="+mode)...)
-			if tc.file != nil {
-				cmd.ExtraFiles = []*os.File{tc.file}
-			}
-			output, runErr := cmd.CombinedOutput()
-			if runErr != nil {
-				t.Fatalf("run error=%v output=%q", runErr, output)
+			if err := <-results[i]; err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
 }
 
+var adoptSlots = make(chan struct{}, 8)
+
+func startAdoptProcess(mode string, env []string, file *os.File) <-chan error {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAdoptProcess$")
+	cmd.Env = slices.Concat(withoutCustodyEnv(os.Environ()), env, []string{"FRANK_ADOPT_HELPER=" + mode})
+	if file != nil {
+		cmd.ExtraFiles = []*os.File{file}
+	}
+	done := make(chan error, 1)
+	go func() {
+		adoptSlots <- struct{}{}
+		defer func() { <-adoptSlots }()
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			err = fmt.Errorf("run error=%w output=%q", err, output)
+		}
+		done <- err
+	}()
+	return done
+}
+
 func TestAdoptQueuedConnectionStillReturnsUsableListener(t *testing.T) {
+	t.Parallel()
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -273,11 +317,8 @@ func TestAdoptQueuedConnectionStillReturnsUsableListener(t *testing.T) {
 			t.Errorf("close queued connection: %v", err)
 		}
 	})
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAdoptProcess$")
-	cmd.Env = append(withoutCustodyEnv(os.Environ()), append(custodyEnv(listener.Addr().String()), "FRANK_ADOPT_HELPER=success")...)
-	cmd.ExtraFiles = []*os.File{file}
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("queued-connection adoption: %v: %q", err, output)
+	if err := <-startAdoptProcess("success", custodyEnv(listener.Addr().String()), file); err != nil {
+		t.Fatalf("queued-connection adoption: %v", err)
 	}
 }
 

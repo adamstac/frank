@@ -5,13 +5,14 @@ its name, and serve the app as an ordinary `http.Handler`.
 
 ## Try one route
 
-Start in an empty directory with Go 1.25 or later. If you already have a
-module, skip the first command.
+Start in an empty directory with Go 1.25 or later. Use the newest patch of a
+Go release that still gets [security fixes](https://go.dev/doc/devel/release#policy).
+If you already have a module, skip the first command.
 
 ```sh
 go mod init example.com/songbook
-go get frankgo.dev/frank@v0.3.1
-go get -tool frankgo.dev/frank/cmd/frank@v0.3.1
+go get frankgo.dev/frank@v0.3.2
+go get -tool frankgo.dev/frank/cmd/frank@v0.3.2
 go tool frank version
 ```
 
@@ -88,12 +89,18 @@ curl -fsSL https://bkt.sh/adamstac/frank/install.sh | sh
 bkt install adamstac/frank
 ```
 
+The standalone CLI runs on macOS and Linux, on arm64 and amd64. `frank dev`
+needs macOS or Linux, whichever way you run it.
+
 [BKT](https://bkt.sh/) is currently in invite-only beta. Match the standalone
 CLI version to your project's Frank version.
 
 ## Links
 
 - [Website](https://frankgo.dev)
+- [Docs](https://frankgo.dev/docs)
+- [Changelog](https://frankgo.dev/changelog)
+- [Blog](https://frankgo.dev/blog)
 - [API reference](https://pkg.go.dev/frankgo.dev/frank)
 - [Issues](https://github.com/adamstac/frank/issues)
 

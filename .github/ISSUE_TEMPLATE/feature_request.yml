@@ -1,6 +1,6 @@
 name: Feature request
 description: Describe a problem Frank could help with.
-labels: ["idea"]
+labels: ["enhancement"]
 body:
   - type: textarea
     id: problem

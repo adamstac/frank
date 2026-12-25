@@ -43,10 +43,11 @@ const SchemaV1 Schema = "frank.inspect/v1"
 // `go tool frank version` for that.
 const FrameworkVersion Version = "v0.1.0-alpha.2"
 
-// Schema identifies a closed inspection wire schema.
+// Schema names the format of an inspection envelope.
 type Schema string
 
-// Version identifies a Frank framework release on the wire.
+// Version is the type of [FrameworkVersion], the protocol identity in an
+// envelope. It doesn't identify a Frank release.
 type Version string
 
 // Code identifies a stable inspection protocol failure.
@@ -239,7 +240,9 @@ func Encode(ctx context.Context, w io.Writer, envelope Envelope) error {
 	return nil
 }
 
-// Decode reads one bounded caller-supplied v1 JSON document.
+// Decode decodes exactly one v1 JSON document from r and validates it. It
+// doesn't limit the document's size, so limit r yourself if you don't trust its
+// source. Fields that v1 doesn't define are ignored.
 func Decode(ctx context.Context, r io.Reader) (Envelope, error) {
 	if r == nil {
 		return Envelope{}, &ProtocolError{Code: CodeMalformedEnvelope, Message: "reader is required"}
